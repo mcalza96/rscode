@@ -173,6 +173,12 @@ fn configuration_numbers_resolve_like_javascript() {
 }
 
 #[test]
+fn configuration_numbers_use_javascript_exponents_and_zero() {
+    let context = context(json!({ "a": -0.0, "b": 1e21, "c": 1.5e-7 }));
+    assert_eq!(resolve_text(Some(WORKSPACE), "${config:a} ${config:b} ${config:c}", &context).unwrap(), "0 1e+21 1.5e-7");
+}
+
+#[test]
 fn configuration_variables_with_invalid_accessor() {
     let context = context(json!({ "editor": { "fontFamily": "foo" } }));
     for text in ["abc ${env} xyz", "abc ${env:} xyz", "abc ${config} xyz", "abc ${config:} xyz", "abc ${config:editor} xyz", "abc ${config:editor..fontFamily} xyz", "abc ${config:editor.none.none2} xyz"] {

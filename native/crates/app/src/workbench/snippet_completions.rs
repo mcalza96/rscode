@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 use files::watcher::{Change, Watcher};
 use futures::StreamExt;
@@ -32,6 +34,8 @@ pub(super) struct SnippetFiles {
     watcher: Option<Watcher>,
     watched: HashMap<PathBuf, u64>,
     next_watch: u64,
+    watch_failed: Arc<AtomicBool>,
+    retry_after: Option<Instant>,
 }
 
 /// What the snippet files are read from, worked out without the disk: the extensions' files with their default
@@ -160,13 +164,13 @@ impl Workbench {
 
     /// The snippet files. With the watcher (`start_snippets_watcher`) they are read again only when the extensions,
     /// the profile or the workspace folders change, or the watcher reports a change in a snippet folder, as upstream's
-    /// `_initFolderSnippets` and `SnippetFile.load` do, so a request touches no disk. Without it every call lists the
+    /// `_initFolderSnippets` and `SnippetFile.load` do, so a request touches no disk. Without a working watch every call lists the
     /// folders and reads the files whose modification time changed.
     pub(super) fn refresh_snippet_files(&mut self) {
         let (extension_sources, errors) = self.extension_snippet_sources();
         let folders = self.snippet_folders();
         let sources = SnippetSources { extension_files: extension_sources.iter().map(|source| (source.location.clone(), source.default_scopes.clone())).collect(), folders };
-        if self.snippet_files.watcher.is_some() && self.snippet_files.read.as_ref() == Some(&sources) {
+        if self.snippet_files.watcher.is_some() && self.snippet_files.read.as_ref() == Some(&sources) && !self.snippet_files.watch_failed.load(Ordering::Relaxed) {
             return;
         }
         #[cfg(test)]
@@ -212,9 +216,7 @@ impl Workbench {
             Ok(watcher) => watcher,
             Err(error) => return eprintln!("[Snippets] {error}"),
         };
-        watcher.on_error(self.watch_errors.clone());
-        self.snippet_files.watcher = Some(watcher);
-        self.snippet_files.read = None;
+        self.install_snippet_watcher(watcher);
         cx.spawn(async move |workbench, cx| {
             while let Some(changes) = receiver.next().await {
                 if workbench.update(cx, |workbench, _| workbench.snippet_folders_changed(&changes)).is_err() {
@@ -225,17 +227,46 @@ impl Workbench {
         .detach();
     }
 
+    fn install_snippet_watcher(&mut self, watcher: Watcher) {
+        // Watcher::watch can return Ok for a suspended watch. An existing folder that hit
+        // ENOSPC stays suspended until it disappears and returns, so retry it ourselves.
+        let failed = self.snippet_files.watch_failed.clone();
+        let report = self.watch_errors.clone();
+        watcher.on_error(Arc::new(move |error| {
+            failed.store(true, Ordering::Relaxed);
+            report(error);
+        }));
+        self.snippet_files.watcher = Some(watcher);
+        self.snippet_files.watched.clear();
+        self.snippet_files.read = None;
+    }
+
     /// `start_snippets_watcher` without its events, which come from outside the test scheduler: the test reports them.
     #[cfg(test)]
     pub(super) fn watch_snippet_folders_without_events(&mut self) {
-        self.snippet_files.watcher = Some(Watcher::new(|_| {}).unwrap());
-        self.snippet_files.read = None;
+        self.install_snippet_watcher(Watcher::new(|_| {}).unwrap());
+    }
+
+    #[cfg(test)]
+    pub(super) fn report_snippet_watch_limit(&self, folder: &Path) {
+        use files::watcher::{WatchError, WatchErrorKind};
+        let report = self.snippet_files.watcher.as_ref().unwrap().error_handler().unwrap();
+        report(&WatchError::new(WatchErrorKind::MaxFilesWatch).add_path(folder.into()));
     }
 
     /// Watches each snippet folder, or the folder above it while it is missing, so its creation is seen.
     fn sync_snippet_watches(&mut self, folders: &[(PathBuf, SnippetSource)]) {
         let state = &mut self.snippet_files;
         let Some(watcher) = state.watcher.as_mut() else { return };
+        if state.retry_after.is_some_and(|deadline| Instant::now() < deadline) {
+            return;
+        }
+        // Backend errors need not name a path. Rebuild the watches before trusting the cache again.
+        if state.watch_failed.swap(false, Ordering::Relaxed) {
+            for (_, id) in state.watched.drain() {
+                watcher.unwatch(id);
+            }
+        }
         let mut targets: BTreeSet<PathBuf> = folders.iter().map(|(folder, _)| if folder.exists() { folder.clone() } else { folder.parent().unwrap_or(folder).to_path_buf() }).collect();
         state.watched.retain(|folder, id| {
             let keep = targets.remove(folder);
@@ -246,11 +277,14 @@ impl Workbench {
         });
         for folder in targets {
             state.next_watch += 1;
-            match watcher.watch(state.next_watch, &folder, false, &[]) {
-                Ok(()) => drop(state.watched.insert(folder, state.next_watch)),
-                Err(error) => eprintln!("[Snippets] {}: {error}", folder.display()),
+            if let Err(error) = watcher.watch(state.next_watch, &folder, false, &[]) {
+                state.watch_failed.store(true, Ordering::Relaxed);
+                eprintln!("[Snippets] {}: {error}", folder.display());
             }
+            state.watched.insert(folder, state.next_watch);
         }
+        // Avoid retrying registration and reporting the same error on every keystroke.
+        state.retry_after = state.watch_failed.load(Ordering::Relaxed).then(|| Instant::now() + Duration::from_secs(5));
     }
 
     /// `onDidFilesChange` of `_initFolderSnippets`: a snippet folder, or a file directly in it, changed; the files are

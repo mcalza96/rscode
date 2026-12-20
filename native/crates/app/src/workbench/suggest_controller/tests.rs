@@ -199,6 +199,33 @@ fn user_snippets_show_and_insert_as_snippets(cx: &mut TestAppContext) {
     assert!(in_snippet(&workbench, cx));
 }
 
+/// A suspended watch can return Ok and report ENOSPC only through on_error.
+#[gpui::test]
+fn snippet_folders_refresh_after_a_watch_limit_and_cache_again_after_recovery(cx: &mut TestAppContext) {
+    use crate::workbench::snippet_completions::SNIPPET_READS;
+    let (workbench, cx) = open(cx, "");
+    workbench.update(cx, |workbench, _| {
+        let folder = workbench.settings.lock().unwrap().user_home().join("snippets");
+        std::fs::create_dir_all(&folder).unwrap();
+        let reports = Arc::new(AtomicUsize::new(0));
+        let count = reports.clone();
+        workbench.watch_errors = Arc::new(move |error| {
+            assert!(files::watcher::is_watch_limit(error));
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+        workbench.watch_snippet_folders_without_events();
+        workbench.refresh_snippet_files();
+        workbench.report_snippet_watch_limit(&folder);
+        assert_eq!(reports.load(Ordering::Relaxed), 1);
+        let path = folder.join("plaintext.json");
+        std::fs::write(&path, r#"{ "Greet": { "prefix": "hello", "body": "hello" } }"#).unwrap();
+        let before = SNIPPET_READS.with(std::cell::Cell::get);
+        assert!(workbench.snippet_files().iter().any(|(file, _, _)| file == &path));
+        workbench.refresh_snippet_files();
+        assert_eq!(SNIPPET_READS.with(std::cell::Cell::get), before + 1);
+    });
+}
+
 /// snippetsService.ts `_initFolderSnippets`: with the watcher the snippet folders are read once, typing and moving the
 /// cursor read none, and a change the watcher reports in a snippet folder reads them again.
 #[gpui::test]

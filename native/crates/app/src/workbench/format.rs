@@ -226,7 +226,7 @@ impl Workbench {
     /// line before them).
     fn modified_ranges(&self, key: &ModelKey) -> Option<Option<Vec<(Position, Position)>>> {
         let editor = self.editors.model(&key.scheme, &key.path)?;
-        let changes = self.quick_diff_line_changes(editor)?;
+        let changes = self.current_quick_diff_line_changes(editor)?;
         let lines = &editor.document().lines;
         let ranges = changes
             .iter()

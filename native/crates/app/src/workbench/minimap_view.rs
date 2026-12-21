@@ -266,7 +266,7 @@ fn follow_edits(sampling: &mut MinimapSampling, model: &TextModel, version: u32,
 }
 
 /// The 0-based model line `line` moved through `edits`; a line inside a replace keeps its offset in it, clamped.
-fn line_after(edits: &[(u32, Position, Position, Position, usize)], line: usize) -> usize {
+pub(super) fn line_after(edits: &[(u32, Position, Position, Position, usize)], line: usize) -> usize {
     let mut line = line;
     for &(_, start, end, new_end, _) in edits {
         line = if line < start.line {

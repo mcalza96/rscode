@@ -111,6 +111,9 @@ pub(super) struct Entry {
     /// `changes` themselves stay as the diff found them, as quickDiffModel.ts `changes` do, for the peek, the gutter
     /// clicks and the API.
     pub(super) shown: Vec<QuickDiffChange>,
+    /// Each shown change's decoration range, its start and end edges as the edits since the diff left them
+    /// (`mark_edges`): the lines of `shown` come from them, the columns keep where the next edit moves them.
+    pub(super) shown_edges: Vec<(crate::editor::Position, crate::editor::Position)>,
     /// The modified version `shown` has followed the edits to.
     pub(super) shown_version: u32,
     /// `_diffDelayer`: the diff that waits for the edits to stop, with the modified version that started it.
@@ -433,7 +436,7 @@ impl Workbench {
         let edited = entry.versions.len() == versions.len() && entry.versions[..originals] == versions[..originals];
         // An edit the log cannot replay is diffed at once.
         if !edited || !self.follow_quick_diff_edits(&key) {
-            return self.diff_quick_diff_of(&key, versions, cx);
+            return self.diff_quick_diff_of(&key, versions, true, cx);
         }
         let version = versions[originals];
         let entry = self.quick_diffs.entries.get_mut(&key).expect("found above");
@@ -470,29 +473,33 @@ impl Workbench {
             return;
         }
         let Some(versions) = self.quick_diff_versions(&key) else { return };
-        self.diff_quick_diff_of(&key, versions, cx);
+        self.diff_quick_diff_of(&key, versions, true, cx);
         let model_id = self.editors.model(&key.0, &key.1).map(|editor| editor.model_id);
         self.notify_editor_parts(model_id, cx);
     }
 
     /// An action on the changes of the active editor's model, or with `active` false the pane editor's (a gutter
-    /// click, going to a change, the peek), finds those of its text as it is: an edit still waiting for `DIFF_DELAY`
-    /// is diffed first, so the action goes where the gutter draws. quickDiffModel.ts acts on the last diff's
-    /// `changes`, which Monaco clamps to the model.
-    pub(super) fn diff_waiting_quick_diff(&mut self, active: bool, cx: &mut Context<Self>) {
+    /// click, going to a change, the peek and its actions), finds those of its text as it is: an edit still waiting
+    /// for `DIFF_DELAY`, or not yet drawn, is diffed first, so the action goes where the gutter draws. The peek stays
+    /// on the change it showed (`keep_quick_diff_widget`), for the action to step from. True when it diffed.
+    /// quickDiffModel.ts acts on the last diff's `changes`, which Monaco clamps to the model.
+    pub(super) fn diff_waiting_quick_diff(&mut self, active: bool, cx: &mut Context<Self>) -> bool {
         let editor = if active { self.editors.active() } else { self.editors.pane_editor() };
-        let Some(key) = editor.map(|editor| (editor.document().scheme.clone(), editor.document().path.clone())) else { return };
+        let Some((key, model_id)) = editor.map(|editor| ((editor.document().scheme.clone(), editor.document().path.clone()), editor.model_id)) else { return false };
         let generation = self.quick_diffs.generation;
-        let Some(entry) = self.quick_diffs.entries.get(&key) else { return };
-        if entry.diff_soon.is_none() || entry.pending || entry.generation != Some(generation) {
-            return;
+        let Some(entry) = self.quick_diffs.entries.get(&key) else { return false };
+        if entry.pending || entry.generation != Some(generation) {
+            return false;
         }
-        let Some(versions) = self.quick_diff_versions(&key) else { return };
-        self.diff_quick_diff_of(&key, versions, cx);
+        let Some(versions) = self.quick_diff_versions(&key).filter(|versions| *versions != entry.versions) else { return false };
+        self.diff_quick_diff_of(&key, versions, false, cx);
+        self.notify_editor_parts(Some(model_id), cx);
+        true
     }
 
     /// quickDiffModel.ts `diff` and `setChanges`: the model's changes against each original at `versions`.
-    fn diff_quick_diff_of(&mut self, key: &(String, PathBuf), versions: Vec<u32>, cx: &mut Context<Self>) {
+    /// With `follow_widget` false the peek stays on the change it showed (`diff_waiting_quick_diff`).
+    fn diff_quick_diff_of(&mut self, key: &(String, PathBuf), versions: Vec<u32>, follow_widget: bool, cx: &mut Context<Self>) {
         let Some(changes) = self.compute_quick_diff_of(key) else { return };
         let (changes, all_changes) = changes;
         let changes_version = versions[versions.len() - 1];
@@ -500,12 +507,16 @@ impl Workbench {
         entry.versions = versions;
         entry.all_changes = all_changes;
         entry.changes_version = changes_version;
+        entry.shown_edges = changes.iter().map(mark_edges).collect();
         entry.shown = changes.clone();
         entry.shown_version = changes_version;
         entry.diff_soon = None;
         let old_changes = std::mem::replace(&mut entry.changes, changes);
         self.send_diff_information();
-        self.follow_quick_diff_widget(Some(old_changes), cx);
+        match follow_widget {
+            true => self.follow_quick_diff_widget(Some(old_changes), cx),
+            false => self.keep_quick_diff_widget(&old_changes, cx),
+        }
     }
 
     /// `compute_changes` of the model's current text against its loaded originals; `None` while one is not loaded.
@@ -533,7 +544,7 @@ impl Workbench {
         let Some(entry) = self.quick_diffs.entries.get_mut(key) else { return false };
         let model = modified.text_model();
         let Some(edits) = model.edits_since(entry.shown_version) else { return false };
-        follow_edits(&mut entry.shown, &edits.collect::<Vec<_>>());
+        follow_edits(&mut entry.shown, &mut entry.shown_edges, &edits.collect::<Vec<_>>());
         entry.shown_version = model.version_id;
         true
     }
@@ -810,28 +821,42 @@ impl Workbench {
     }
 }
 
+/// quickDiffDecorator.ts `Number.MAX_VALUE`: the end of any line, with room left to move by a column count.
+const LINE_END: usize = usize::MAX / 2;
+
+/// A change's decoration range (quickDiffDecorator.ts): from column 1 of its first line to column 1 of its last, a
+/// deletion's on the end of the line above it, as 0-based positions. A deletion at the start of the file keeps line 0.
+fn mark_edges(change: &QuickDiffChange) -> (crate::editor::Position, crate::editor::Position) {
+    use crate::editor::Position;
+    match (change.start, change.end) {
+        (0, _) => (Position::new(0, 0), Position::new(0, 0)),
+        (start, 0) => (Position::new(start - 1, LINE_END), Position::new(start - 1, LINE_END)),
+        (start, end) => (Position::new(start - 1, 0), Position::new(end - 1, 0)),
+    }
+}
+
 /// The changes follow `edits`, the replaces the model made after their version (`TextModel::edits_since`), as their
-/// decorations do until the next diff (`folding.rs::tracked`, intervalTree.ts `nodeAcceptEdit`). A change's range
-/// starts and ends on column 1 of its first and last lines, a deletion's on the end of the line above it
-/// (quickDiffDecorator.ts), and the range grows when text is typed at its edges (`AlwaysGrowsWhenTypingAtEdges`).
-fn follow_edits(changes: &mut [QuickDiffChange], edits: &[(crate::editor::Position, crate::editor::Position, crate::editor::Position)]) {
-    use crate::editor::{Position, folding::tracked};
-    // quickDiffDecorator.ts `Number.MAX_VALUE`: the end of any line, with room left to move by a column count.
-    const LINE_END: usize = usize::MAX / 2;
-    let follow = |line: usize, column: usize, sticks_to_previous: bool| edits.iter().fold(Position::new(line - 1, column), |marker, &(start, end, new_end)| tracked(marker, start, end, new_end, sticks_to_previous)).line + 1;
-    for change in changes.iter_mut() {
-        if change.end == 0 {
-            // Line 0 is the place before the first line, where a deletion at the start of the file shows.
-            if change.start != 0 {
-                change.start = follow(change.start, LINE_END, true);
-            }
-            change.modified = diff::LineRange { start: change.start + 1, end: change.start + 1 };
+/// decorations do until the next diff: each edge of their range (`edges`, from `mark_edges`) moves as
+/// `folding.rs::tracked` moves a marker (intervalTree.ts `nodeAcceptEdit`), the start sticking to the char before it
+/// and the end not, so the range grows when text is typed at its edges (`AlwaysGrowsWhenTypingAtEdges`).
+fn follow_edits(changes: &mut [QuickDiffChange], edges: &mut [(crate::editor::Position, crate::editor::Position)], edits: &[(crate::editor::Position, crate::editor::Position, crate::editor::Position)]) {
+    use crate::editor::folding::tracked;
+    for (change, (start, end)) in changes.iter_mut().zip(edges.iter_mut()) {
+        // Line 0 is the place before the first line, where a deletion at the start of the file shows.
+        if change.start == 0 {
             continue;
         }
-        let start = follow(change.start, 0, true);
-        change.end = follow(change.end, 0, false).max(start);
-        change.start = start;
-        change.modified = diff::LineRange { start, end: change.end + 1 };
+        for &(edit_start, edit_end, new_end) in edits {
+            *start = tracked(*start, edit_start, edit_end, new_end, true);
+            *end = tracked(*end, edit_start, edit_end, new_end, false).max(*start);
+        }
+        change.start = start.line + 1;
+        if change.end == 0 {
+            change.modified = diff::LineRange { start: change.start + 1, end: change.start + 1 };
+        } else {
+            change.end = end.line + 1;
+            change.modified = diff::LineRange { start: change.start, end: change.end + 1 };
+        }
     }
 }
 
@@ -1001,11 +1026,11 @@ mod tests {
         // Version 3 types two line breaks on line 2; version 4 removes lines 9 and 10, from the end of line 8.
         let edits = [(position(1), position(1), position(3)), (position(7), position(9), position(7))];
         let mut changes = diffed;
-        follow_edits(&mut changes, &edits);
+        follow_edits(&mut changes, &mut diffed.iter().map(mark_edges).collect::<Vec<_>>(), &edits);
         assert_eq!(starts(&changes), [(7, 7), (8, 8), (10, 0)]);
         assert_eq!((changes[0].modified.start, changes[0].modified.end), (7, 8));
         let mut changes = diffed;
-        follow_edits(&mut changes, &edits[1..]);
+        follow_edits(&mut changes, &mut diffed.iter().map(mark_edges).collect::<Vec<_>>(), &edits[1..]);
         assert_eq!(starts(&changes), [(5, 5), (7, 8), (8, 0)]);
     }
 
@@ -1100,6 +1125,13 @@ mod tests {
         // A line break at the end of line 3 leaves the mark where it is.
         edit(&workbench, cx, (2, 1), (2, 1), "\n");
         assert_eq!(marks(&workbench, cx), [(2, 3), (7, 7)]);
+        // One char at a time moves the mark as one edit of the same text: the edges keep their columns between edits.
+        // `y` at the start of the mark's last line moves its end past the `y`; a line break after the `y` then leaves
+        // `B` on line 4, inside the mark.
+        edit(&workbench, cx, (2, 0), (2, 0), "y");
+        assert_eq!(marks(&workbench, cx), [(2, 3), (7, 7)]);
+        edit(&workbench, cx, (2, 1), (2, 1), "\n");
+        assert_eq!(marks(&workbench, cx), [(2, 4), (8, 8)]);
     }
 
     /// Going to a change while an edit waits for its diff goes to the change of the text as it is: lines removed
@@ -1115,6 +1147,69 @@ mod tests {
             let selection = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selection().head.line);
             assert_eq!(selection, line, "{command}");
         }
+    }
+
+    fn peek_state(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> (Option<usize>, usize) {
+        workbench.read_with(cx, |workbench, _| (workbench.quick_diffs.widget.as_ref().map(|widget| widget.index), workbench.editors.active().unwrap().selection().head.line))
+    }
+
+    fn run(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, command: &str) {
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command(command, vec![], window, cx)));
+        quick_diff_state(workbench, cx);
+    }
+
+    /// The peek's next change finds a change an edit made while the peek showed the only one, before the diff runs.
+    #[gpui::test]
+    fn the_peek_goes_to_a_change_made_while_it_showed_the_only_one(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = super::super::quick_diff_widget::tests::quick_diff_window(cx, "peek-new-change", "one\nTWO\nthree\nfour", &[("HEAD", "one\ntwo\nthree\nfour", QuickDiffKind::Primary, "git")]);
+        quick_diff_state(&workbench, cx);
+        run(&workbench, cx, "editor.action.dirtydiff.next");
+        assert_eq!(peek_state(&workbench, cx), (Some(0), 1));
+        edit(&workbench, cx, (3, 0), (3, 4), "FOUR");
+        run(&workbench, cx, "editor.action.dirtydiff.next");
+        assert_eq!(peek_state(&workbench, cx), (Some(1), 3));
+    }
+
+    /// The diff a next change runs first keeps the peek on the change it showed, so the step goes to the change
+    /// after it and not the one after that.
+    #[gpui::test]
+    fn the_peek_steps_from_the_change_it_showed_when_the_diff_runs_first(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = super::super::quick_diff_widget::tests::quick_diff_window(cx, "peek-step", "A\nb\nC\nd\nE", &[("HEAD", "a\nb\nc\nd\ne", QuickDiffKind::Primary, "git")]);
+        quick_diff_state(&workbench, cx);
+        run(&workbench, cx, "editor.action.dirtydiff.next");
+        assert_eq!(peek_state(&workbench, cx), (Some(0), 0));
+        // A line added to the first change: `C` is now line 4.
+        edit(&workbench, cx, (0, 1), (0, 1), "\nX");
+        run(&workbench, cx, "editor.action.dirtydiff.next");
+        assert_eq!(peek_state(&workbench, cx), (Some(1), 3));
+    }
+
+    /// A peek action sends the changes of the text as it is: lines typed above the shown change while the diff
+    /// waits move it in the arguments too. A change the diff no longer finds as it was shown runs nothing.
+    #[gpui::test]
+    fn a_peek_action_sends_the_changes_of_the_text_as_it_is(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = super::super::quick_diff_widget::tests::quick_diff_window(cx, "peek-action", "one\nTWO\nthree\nFOUR", &[("HEAD", "one\ntwo\nthree\nfour", QuickDiffKind::Primary, "git")]);
+        let sent = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let record = sent.clone();
+        workbench.update_in(cx, |workbench, _, _| {
+            workbench.commands.register("test.quickDiffAction", move |_, args, _, _| {
+                record.borrow_mut().push((args[1][args[2].as_u64().unwrap() as usize]["modifiedStartLineNumber"].as_u64().unwrap(), args[1].as_array().unwrap().len()));
+                Outcome::done()
+            });
+        });
+        quick_diff_state(&workbench, cx);
+        run(&workbench, cx, "editor.action.dirtydiff.next");
+        edit(&workbench, cx, (0, 0), (0, 0), "zero\n");
+        workbench.update_in(cx, |workbench, window, cx| workbench.run_quick_diff_action("test.quickDiffAction", window, cx));
+        assert_eq!(*sent.borrow(), [(3, 3)]);
+        // The shown change typed back to the original: the action does not run on the change the peek moves to.
+        run(&workbench, cx, "editor.action.dirtydiff.next");
+        let shown = peek_state(&workbench, cx).0.unwrap();
+        let line = workbench.read_with(cx, |workbench, _| workbench.quick_diff_changes(workbench.editors.active().unwrap())[shown].start - 1);
+        let text = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().lines[line].clone());
+        edit(&workbench, cx, (line, 0), (line, text.chars().count()), &text.to_lowercase());
+        workbench.update_in(cx, |workbench, window, cx| workbench.run_quick_diff_action("test.quickDiffAction", window, cx));
+        assert_eq!(sent.borrow().len(), 1);
     }
 
     #[test]

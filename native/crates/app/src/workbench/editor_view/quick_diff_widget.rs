@@ -22,7 +22,7 @@ const FRAME_WIDTH: f32 = 1.;
 pub(in crate::workbench) struct PeekWidget {
     model_id: u32,
     zone_id: u32,
-    index: usize,
+    pub(super) index: usize,
     /// `providerId`: the quick diff of the shown change, an index into the entry's quick diffs.
     provider: usize,
     /// The original lines (`QuickDiffModel.originalTextModels`) and the inline diff the embedded editor computes.
@@ -104,11 +104,19 @@ pub(super) fn change_json(change: &QuickDiffChange) -> Value {
     })
 }
 
+/// Whether two changes of a model are one change before and after an edit of it: the same quick diff, kind and
+/// original lines, which an edit of the modified model does not move.
+fn same_change(a: &QuickDiffChange, b: &QuickDiffChange) -> bool {
+    (a.provider, a.kind, a.original_start, a.original_end) == (b.provider, b.kind, b.original_start, b.original_end)
+}
+
 impl Workbench {
     pub(in crate::workbench) fn register_quick_diff_commands(&mut self) {
         self.register_quick_diff_visibility_commands();
         for (id, forward) in [("editor.action.dirtydiff.next", true), ("editor.action.dirtydiff.previous", false)] {
             self.commands.register(id, move |workbench, _, window, cx| {
+                // A change an edit made while the peek showed the only one counts too.
+                workbench.diff_waiting_quick_diff(false, cx);
                 if workbench.quick_diff_can_navigate() {
                     workbench.navigate_quick_diff(forward, None, window, cx);
                 }
@@ -379,6 +387,21 @@ impl Workbench {
         }
     }
 
+    /// The peek after a diff an action ran first (`diff_waiting_quick_diff`) stays on the change it showed: the one
+    /// of the same quick diff, kind and original lines (`same_change`). When the diff no longer finds it, the peek
+    /// shows the change at its index, the last one when fewer are left, and closes when none is.
+    pub(in crate::workbench) fn keep_quick_diff_widget(&mut self, old_changes: &[QuickDiffChange], cx: &mut Context<Self>) {
+        let Some(widget) = &self.quick_diffs.widget else { return };
+        let Some(editor) = self.editors.pane_editor().filter(|editor| editor.model_id == widget.model_id) else { return self.close_quick_diff(cx) };
+        let changes = self.quick_diff_changes(editor);
+        if changes.is_empty() {
+            return self.close_quick_diff(cx);
+        }
+        let index = old_changes.get(widget.index).and_then(|shown| changes.iter().position(|change| same_change(change, shown))).unwrap_or(widget.index.min(changes.len() - 1));
+        self.quick_diffs.widget.as_mut().expect("checked above").index = index;
+        self.show_quick_diff_change(index, false, cx);
+    }
+
     /// `QuickDiffWidget.switchQuickDiff`: the other provider's change closest to the shown one, by last modified line.
     fn switch_quick_diff(&mut self, provider: usize, cx: &mut Context<Self>) {
         self.diff_waiting_quick_diff(false, cx);
@@ -501,7 +524,7 @@ impl Workbench {
             .font_family(".SystemUIFont")
             .when_some(self.theme.color("peekViewTitle.background"), |head, color| head.bg(color))
             .child(title)
-            .child(self.quick_diff_actions(editor, entry, widget, window, cx));
+            .child(self.quick_diff_actions(entry, widget, window, cx));
         let body = self.quick_diff_body(container_height - head_height, window, cx);
         let container = div()
             .absolute()
@@ -574,19 +597,45 @@ impl Workbench {
             }))
     }
 
+    /// The arguments of a peek action: the shown change's file, its provider's changes and the shown one's index
+    /// among them.
+    fn quick_diff_action_args(&self) -> Option<Vec<Value>> {
+        let widget = self.quick_diffs.widget.as_ref()?;
+        let editor = self.editors.pane_editor().filter(|editor| editor.model_id == widget.model_id)?;
+        let entry = self.quick_diff_entry(editor)?;
+        let provider_changes: Vec<&QuickDiffChange> = entry.changes.iter().filter(|change| change.provider == widget.provider).collect();
+        let context_index = entry.changes.get(..widget.index)?.iter().filter(|change| change.provider == widget.provider).count();
+        Some(vec![editor.document().uri(), Value::Array(provider_changes.into_iter().map(change_json).collect()), json!(context_index)])
+    }
+
+    /// `QuickDiffWidgetActionRunner.run`: the action with the peek's arguments, then the widget closes.
+    /// A diff the action runs first (`diff_waiting_quick_diff`) sends the changes of the text as it is; when that
+    /// diff no longer finds the shown change as the peek showed it (`same_change`), the
+    /// peek shows what it found and the action does not run, as it would act on lines the user did not see.
+    pub(super) fn run_quick_diff_action(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = |workbench: &Self| {
+            let widget = workbench.quick_diffs.widget.as_ref()?;
+            let editor = workbench.editors.pane_editor().filter(|editor| editor.model_id == widget.model_id)?;
+            workbench.quick_diff_changes(editor).get(widget.index).copied()
+        };
+        let before = shown(self);
+        if self.diff_waiting_quick_diff(false, cx) && !before.zip(shown(self)).is_some_and(|(before, after)| same_change(&before, &after)) {
+            return;
+        }
+        let Some(args) = self.quick_diff_action_args() else { return };
+        drop(self.execute_command(command, args, window, cx));
+        self.close_quick_diff(cx);
+    }
+
     /// `updateActions`: the `scm/change/title` menu reversed, then next, previous and close. A menu action runs with
     /// `[uri, changes, index]` and closes the widget (`QuickDiffWidgetActionRunner`).
-    fn quick_diff_actions(&self, editor: &OpenEditor, entry: &super::quick_diff::Entry, widget: &PeekWidget, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn quick_diff_actions(&self, entry: &super::quick_diff::Entry, widget: &PeekWidget, window: &Window, cx: &mut Context<Self>) -> Div {
         let foreground = self.foreground_or("icon.foreground");
         let hover = self.color("toolbar.hoverBackground");
         let mut context = self.key_context(window);
         let original = &entry.quick_diffs[widget.provider].original;
         context.insert("originalResource".into(), json!(crate::editor::uri_string(&original.scheme, &original.path)));
         context.insert("originalResourceScheme".into(), json!(original.scheme));
-        // The context is the provider's changes and the shown one's index among them.
-        let provider_changes: Vec<&QuickDiffChange> = entry.changes.iter().filter(|change| change.provider == widget.provider).collect();
-        let context_index = entry.changes[..widget.index].iter().filter(|change| change.provider == widget.provider).count();
-        let args = vec![editor.document().uri(), Value::Array(provider_changes.into_iter().map(change_json).collect()), json!(context_index)];
         let mut bar = div().flex_1().flex().justify_end().items_center().pr(px(2.));
         let mut commands: Vec<(String, String)> = Vec::new();
         for action in crate::menus::menu_actions(&self.menus, MenuId::ScmChangeContext, &context) {
@@ -599,7 +648,6 @@ impl Workbench {
                 Some(crate::menus::CommandIcon::Codicon(name)) => self.icon(name, 22., 16., foreground),
                 _ => div().px(px(4.)).child(title.clone()),
             };
-            let args = args.clone();
             let command = id.clone();
             bar = bar.child(
                 icon.id(gpui::SharedString::from(format!("quick-diff-{id}")))
@@ -608,8 +656,7 @@ impl Workbench {
                     .hover(move |action| action.bg(hover))
                     .on_click(cx.listener(move |workbench, _: &ClickEvent, window, cx| {
                         cx.stop_propagation();
-                        drop(workbench.execute_command(&command, args.clone(), window, cx));
-                        workbench.close_quick_diff(cx);
+                        workbench.run_quick_diff_action(&command, window, cx);
                     }))
                     .child(self.hover_target(gpui::SharedString::from(format!("quick-diff-hover-{id}")), super::super::hover::HoverContent::Text(title), HoverOptions::mouse())),
             );

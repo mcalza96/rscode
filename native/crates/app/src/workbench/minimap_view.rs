@@ -235,7 +235,7 @@ fn follow_edits(sampling: &mut MinimapSampling, model: &TextModel, version: u32,
     for (index, &(_, start, end, new_end, _)) in edits.iter().enumerate() {
         // shortcut: a line two versions between frames both edit counts its last line breaks at both, where upstream
         // breaks it per version; upgrade if the word wrap keeps the breaks of each version.
-        let new_count = |line: usize| new.count(line_after(edits[index + 1..].iter().map(|&(_, start, end, new_end, _)| (start, end, new_end)), line));
+        let new_count = |line: usize| new.count(line_after(&edits[index + 1..], line));
         let (deleting, inserting) = (end.line - start.line, new_end.line - start.line);
         let editing = deleting.min(inserting);
         let edit_start = counts[..start.line].iter().sum::<usize>() + 1;
@@ -265,11 +265,10 @@ fn follow_edits(sampling: &mut MinimapSampling, model: &TextModel, version: u32,
     }
 }
 
-/// The 0-based model line `line` moved through `edits`, each (start, end, new end); a line inside a replace keeps
-/// its offset in it, clamped.
-pub(super) fn line_after(edits: impl IntoIterator<Item = (Position, Position, Position)>, line: usize) -> usize {
+/// The 0-based model line `line` moved through `edits`; a line inside a replace keeps its offset in it, clamped.
+fn line_after(edits: &[(u32, Position, Position, Position, usize)], line: usize) -> usize {
     let mut line = line;
-    for (start, end, new_end) in edits {
+    for &(_, start, end, new_end, _) in edits {
         line = if line < start.line {
             line
         } else if line > end.line {

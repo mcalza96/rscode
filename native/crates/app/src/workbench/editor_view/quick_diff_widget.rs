@@ -181,6 +181,7 @@ impl Workbench {
         if self.quick_diff_editor_focused(window) {
             self.focus_outer_editor(window, cx);
         }
+        self.diff_waiting_quick_diff(true, cx);
         let Some(editor) = self.editors.active() else { return };
         let changes = self.quick_diff_changes(editor).to_vec();
         if changes.is_empty() {
@@ -202,6 +203,7 @@ impl Workbench {
 
     /// `GotoNextChangeAction`, `GotoPreviousChangeAction`: the cursor to the change's first line, centered.
     fn go_to_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_waiting_quick_diff(true, cx);
         let viewport = self.editors.viewport;
         let Some(editor) = self.editors.active() else { return };
         let changes = self.quick_diff_changes(editor).to_vec();
@@ -212,7 +214,8 @@ impl Workbench {
         let eligible = |change: &QuickDiffChange| self.quick_diff_change_visible(editor, change);
         let index = if forward { next_closest(&changes, line, false, eligible) } else { previous_closest(&changes, line, false, eligible) };
         let editor = self.editors.active_mut().expect("checked above");
-        let position = Position::new(changes[index].start.max(1) - 1, 0);
+        // Changes the diff could not refresh yet (an original still loading) may name a line the model lost.
+        let position = Position::new((changes[index].start.max(1) - 1).min(editor.document().lines.len() - 1), 0);
         editor.set_selections(vec![Selection::caret(position)]);
         editor.reveal_range(position, position, VerticalReveal::Center, viewport);
         self.cursor_position_changed(Cursor { moved: true, source: "api", reveal: Reveal::Nothing }, cx);
@@ -236,7 +239,7 @@ impl Workbench {
         let editor_lines = (viewport.height / viewport.line_height).floor() as usize;
         let height_in_lines = (change_height(&change) + 2 + 6).min(editor_lines / 3);
         let height = height_in_lines as f32 * viewport.line_height + 1.;
-        let position = Position::new(modified_end_line(&change) - 1, 0);
+        let position = Position::new((modified_end_line(&change) - 1).min(editor.document().lines.len() - 1), 0);
         let old = self.quick_diffs.widget.take();
         let editor = self.editors.pane_editor_mut().expect("checked above");
         let zone_id = match old.as_ref().filter(|widget| widget.model_id == model_id && !use_position) {
@@ -378,6 +381,7 @@ impl Workbench {
 
     /// `QuickDiffWidget.switchQuickDiff`: the other provider's change closest to the shown one, by last modified line.
     fn switch_quick_diff(&mut self, provider: usize, cx: &mut Context<Self>) {
+        self.diff_waiting_quick_diff(false, cx);
         let Some(widget) = &self.quick_diffs.widget else { return };
         let Some(editor) = self.editors.pane_editor().filter(|editor| editor.model_id == widget.model_id) else { return };
         let changes = self.quick_diff_changes(editor);
@@ -412,6 +416,7 @@ impl Workbench {
     /// `onEditorMouseUp` on a change's glyph with `scm.diffDecorationsGutterAction` `diff`: the shown change closes
     /// the widget, another one shows.
     pub(super) fn quick_diff_glyph_clicked(&mut self, line: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.diff_waiting_quick_diff(true, cx);
         let Some(editor) = self.editors.active() else { return };
         let Some(index) = self.quick_diff_changes(editor).iter().position(|change| line_intersects(line, change)) else { return };
         let shown = self.quick_diffs.widget.as_ref().filter(|widget| widget.model_id == editor.model_id).map(|widget| widget.index);

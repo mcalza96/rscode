@@ -106,7 +106,12 @@ pub(super) struct Entry {
     pub(super) all_changes: Vec<QuickDiffChange>,
     /// `changesVersionId`: the modified version the changes are for.
     pub(super) changes_version: u32,
-    /// The modified version `changes` have followed the edits to since they were computed (`follow_edits`).
+    /// The changes as their decorations show them (quickDiffDecorator.ts sets decorations from `changes`, and the
+    /// model moves them with each edit): `changes` moved through the edits since their diff (`follow_edits`).
+    /// `changes` themselves stay as the diff found them, as quickDiffModel.ts `changes` do, for the peek, the gutter
+    /// clicks and the API.
+    pub(super) shown: Vec<QuickDiffChange>,
+    /// The modified version `shown` has followed the edits to.
     pub(super) shown_version: u32,
     /// `_diffDelayer`: the diff that waits for the edits to stop, with the modified version that started it.
     pub(super) diff_soon: Option<(u32, Task<()>)>,
@@ -426,10 +431,10 @@ impl Workbench {
         }
         let originals = versions.len() - 1;
         let edited = entry.versions.len() == versions.len() && entry.versions[..originals] == versions[..originals];
-        if !edited {
+        // An edit the log cannot replay is diffed at once.
+        if !edited || !self.follow_quick_diff_edits(&key) {
             return self.diff_quick_diff_of(&key, versions, cx);
         }
-        self.follow_quick_diff_edits(&key);
         let version = versions[originals];
         let entry = self.quick_diffs.entries.get_mut(&key).expect("found above");
         if entry.diff_soon.as_ref().is_some_and(|(waiting, _)| *waiting == version) {
@@ -479,6 +484,7 @@ impl Workbench {
         entry.versions = versions;
         entry.all_changes = all_changes;
         entry.changes_version = changes_version;
+        entry.shown = changes.clone();
         entry.shown_version = changes_version;
         entry.diff_soon = None;
         let old_changes = std::mem::replace(&mut entry.changes, changes);
@@ -504,13 +510,16 @@ impl Workbench {
         Some(compute_changes(&inputs, &modified.document().lines, quick_diff_options(ignore_trim_whitespace)))
     }
 
-    /// The changes follow the edits made since they were last moved (`follow_edits`).
-    fn follow_quick_diff_edits(&mut self, key: &(String, PathBuf)) {
-        let Some(modified) = self.editors.model(&key.0, &key.1) else { return };
-        let Some(entry) = self.quick_diffs.entries.get_mut(key) else { return };
+    /// The shown changes follow the edits made since they were last moved (`follow_edits`); false when the model's
+    /// log no longer holds all of those edits, which leaves them to the next diff.
+    fn follow_quick_diff_edits(&mut self, key: &(String, PathBuf)) -> bool {
+        let Some(modified) = self.editors.model(&key.0, &key.1) else { return false };
+        let Some(entry) = self.quick_diffs.entries.get_mut(key) else { return false };
         let model = modified.text_model();
-        follow_edits(&mut entry.changes, &model.edits, entry.shown_version);
+        let Some(edits) = model.edits_since(entry.shown_version) else { return false };
+        follow_edits(&mut entry.shown, &edits.collect::<Vec<_>>());
         entry.shown_version = model.version_id;
+        true
     }
 
     /// formatModified.ts `getModifiedRanges` diffs the model as it is now (`computeDirtyDiff`): the stored changes
@@ -653,12 +662,12 @@ impl Workbench {
         let Some(entry) = self.quick_diff_entry(editor) else { return Vec::new() };
         let primary = entry.quick_diffs.iter().position(|quick_diff| quick_diff.kind == QuickDiffKind::Primary);
         let mut decorations = Vec::new();
-        for change in &entry.changes {
+        for change in &entry.shown {
             let quick_diff = &entry.quick_diffs[change.provider];
             if !self.quick_diff_provider_visible(&quick_diff.id) {
                 continue;
             }
-            let overlaps_primary = entry.changes.iter().any(|other| Some(other.provider) == primary && touches(other.modified, change.modified));
+            let overlaps_primary = entry.shown.iter().any(|other| Some(other.provider) == primary && touches(other.modified, change.modified));
             if quick_diff.kind != QuickDiffKind::Primary && overlaps_primary {
                 continue;
             }
@@ -785,16 +794,12 @@ impl Workbench {
     }
 }
 
-/// The changes follow each replace the model logged after `version` as their decorations do until the next diff
-/// (textModel.ts decoration tracking): each 1-based line moves as `minimap_view.rs::line_after` moves a model line. A
-/// log that no longer reaches back to `version` (a reload) leaves them in place.
-fn follow_edits(changes: &mut [QuickDiffChange], edits: &[(u32, crate::editor::Position, crate::editor::Position, crate::editor::Position, usize)], version: u32) {
-    if !edits.first().is_some_and(|(first, ..)| *first <= version) {
-        return;
-    }
-    let edits = &edits[edits.partition_point(|(edit_version, ..)| *edit_version < version)..];
+/// The changes follow `edits`, the replaces the model made after their version (`TextModel::edits_since`), as their decorations do until
+/// the next diff (textModel.ts decoration tracking): each 1-based line moves as `minimap_view.rs::line_after` moves
+/// a model line.
+fn follow_edits(changes: &mut [QuickDiffChange], edits: &[(crate::editor::Position, crate::editor::Position, crate::editor::Position)]) {
     // Line 0 is the place before the first line, where a deletion at the start of the file shows.
-    let follow = |line: usize| if line == 0 { 0 } else { crate::workbench::minimap_view::line_after(edits, line - 1) + 1 };
+    let follow = |line: usize| if line == 0 { 0 } else { crate::workbench::minimap_view::line_after(edits.iter().copied(), line - 1) + 1 };
     for change in changes.iter_mut() {
         change.start = follow(change.start);
         if change.end != 0 {
@@ -969,79 +974,78 @@ mod tests {
         let diffed = [change(ChangeKind::Modify, (5, 5), (5, 5), 0, (5, 6)), change(ChangeKind::Add, (7, 8), (6, 0), 0, (7, 9)), change(ChangeKind::Delete, (10, 0), (9, 10), 0, (11, 11))];
         let starts = |changes: &[QuickDiffChange]| changes.iter().map(|change| (change.start, change.end)).collect::<Vec<_>>();
         // Version 3 types two line breaks on line 2; version 4 removes lines 9 and 10, from the end of line 8.
-        let edits = [(3, position(1), position(1), position(3), 0), (4, position(7), position(9), position(7), 0)];
+        let edits = [(position(1), position(1), position(3)), (position(7), position(9), position(7))];
         let mut changes = diffed;
-        follow_edits(&mut changes, &edits, 3);
+        follow_edits(&mut changes, &edits);
         assert_eq!(starts(&changes), [(7, 7), (8, 8), (10, 0)]);
         assert_eq!((changes[0].modified.start, changes[0].modified.end), (7, 8));
-        // Only the edits from the changes' version on move them.
         let mut changes = diffed;
-        follow_edits(&mut changes, &edits, 4);
+        follow_edits(&mut changes, &edits[1..]);
         assert_eq!(starts(&changes), [(5, 5), (7, 8), (8, 0)]);
-        // A log that starts after the changes' version leaves them in place.
-        let mut changes = diffed;
-        follow_edits(&mut changes, &edits[1..], 3);
-        assert_eq!(changes, diffed);
     }
 
-    /// quickDiffModel.ts `_diffDelayer`: typing moves the changes at once and diffs 200 ms after the last edit.
+    /// The decorations of the active editor's quick diff, the changes the diff found, and the version they are for.
+    fn quick_diff_state(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext) -> (u32, Vec<(ChangeKind, usize)>, Vec<(ChangeKind, usize)>) {
+        workbench.update_in(cx, |workbench, _, cx| {
+            workbench.update_quick_diff(cx);
+            let editor = workbench.editors.active().unwrap();
+            let lines = |changes: &mut dyn Iterator<Item = QuickDiffChange>| changes.map(|change| (change.kind, change.start)).collect::<Vec<_>>();
+            let shown = lines(&mut workbench.quick_diff_decorations(editor).into_iter().map(|(change, _)| change));
+            let changes = lines(&mut workbench.quick_diff_changes(editor).iter().copied());
+            (workbench.quick_diff_entry(editor).unwrap().changes_version, shown, changes)
+        })
+    }
+
+    /// quickDiffModel.ts `_diffDelayer`: typing moves the decorations at once and diffs 200 ms after the last edit;
+    /// the changes the peek and the API read stay as the last diff found them until then.
     #[gpui::test]
     fn an_edit_diffs_the_model_again_after_the_typing_stops(cx: &mut gpui::TestAppContext) {
-        let app_root = std::path::Path::new(env!("VSCODE_SRC")).to_path_buf();
-        let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
-        let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
-        let dir = std::env::temp_dir().join(format!("code-gpui-quick-diff-delay-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = if cfg!(windows) { dir.join("a.md") } else { dir.canonicalize().unwrap().join("a.md") };
-        std::fs::write(&file, "one\nTWO").unwrap();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
-        let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
-        let original = json!({ "scheme": "ext", "path": file.to_string_lossy() });
-        workbench.update_in(cx, |workbench, window, cx| {
-            workbench.open_file(file.clone(), true, window, cx);
-            drop(workbench.handle_quick_diff_request("$registerQuickDiffProvider", &[json!(7), json!([{ "pattern": "**/*.md" }]), json!("ext.diff"), json!("Ext"), Value::Null], cx));
-            workbench.update_quick_diff(cx);
-        });
-        for message in receiver.try_iter().filter(|message| message.method == "$provideOriginalResource") {
-            message.reply.unwrap().send(Ok(original.clone())).unwrap();
-        }
-        cx.run_until_parked();
-        for message in receiver.try_iter().filter(|message| message.method == "resolveTextContent") {
-            message.reply.unwrap().send(Ok(json!("one\ntwo"))).unwrap();
-        }
-        cx.run_until_parked();
-        let state = |workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext| {
-            workbench.update_in(cx, |workbench, _, cx| {
-                workbench.update_quick_diff(cx);
-                let editor = workbench.editors.active().unwrap();
-                let version = workbench.quick_diff_entry(editor).unwrap().changes_version;
-                (version, workbench.quick_diff_changes(editor).iter().map(|change| (change.kind, change.start)).collect::<Vec<_>>())
-            })
-        };
-        let (diffed, changes) = state(&workbench, cx);
-        assert_eq!(changes, [(ChangeKind::Modify, 2)]);
+        let (workbench, cx) = super::super::quick_diff_widget::tests::quick_diff_window(cx, "delay", "one\nTWO", &[("HEAD", "one\ntwo", QuickDiffKind::Primary, "git")]);
+        let (diffed, shown, changes) = quick_diff_state(&workbench, cx);
+        assert_eq!((shown, changes), (vec![(ChangeKind::Modify, 2)], vec![(ChangeKind::Modify, 2)]));
         let typed = |workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext| {
             workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("type", vec![json!({ "text": "zero\n" })], window, cx)));
         };
-        // A new first line: the change moves down with it, and no diff runs yet.
+        // A new first line: the decoration moves down with it, and no diff runs yet.
         typed(&workbench, cx);
-        assert_eq!(state(&workbench, cx), (diffed, vec![(ChangeKind::Modify, 3)]));
+        assert_eq!(quick_diff_state(&workbench, cx), (diffed, vec![(ChangeKind::Modify, 3)], vec![(ChangeKind::Modify, 2)]));
         // Another edit before the delay ends starts the wait again.
         cx.executor().advance_clock(DIFF_DELAY - Duration::from_millis(50));
         typed(&workbench, cx);
-        assert_eq!(state(&workbench, cx), (diffed, vec![(ChangeKind::Modify, 4)]));
+        assert_eq!(quick_diff_state(&workbench, cx), (diffed, vec![(ChangeKind::Modify, 4)], vec![(ChangeKind::Modify, 2)]));
         cx.executor().advance_clock(DIFF_DELAY - Duration::from_millis(50));
         cx.run_until_parked();
-        assert_eq!(state(&workbench, cx).0, diffed);
+        assert_eq!(quick_diff_state(&workbench, cx).0, diffed);
         // `DIFF_DELAY` after the last edit, the model is diffed: the two typed lines are added lines.
         cx.executor().advance_clock(Duration::from_millis(50));
         cx.run_until_parked();
-        let (version, changes) = state(&workbench, cx);
+        let (version, shown, changes) = quick_diff_state(&workbench, cx);
         assert!(version > diffed);
-        assert_eq!(changes, [(ChangeKind::Add, 1), (ChangeKind::Modify, 4)]);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(shown, [(ChangeKind::Add, 1), (ChangeKind::Modify, 4)]);
+        assert_eq!(changes, shown);
+    }
+
+    /// An edit of more replaces than the model logs (one Replace All) cannot be replayed: the model is diffed at
+    /// once rather than drawing its changes a line off. Only the last line differs from the original before it.
+    #[gpui::test]
+    fn an_edit_the_log_cannot_replay_diffs_at_once(cx: &mut gpui::TestAppContext) {
+        let text = format!("{}CHANGED", "x\na\n".repeat(1001));
+        let original = format!("{}line", "x\na\n".repeat(1001));
+        let (workbench, cx) = super::super::quick_diff_widget::tests::quick_diff_window(cx, "replace-all", &text, &[("HEAD", &original, QuickDiffKind::Primary, "git")]);
+        let modified = |changes: Vec<(ChangeKind, usize)>| changes.into_iter().filter(|(kind, _)| *kind == ChangeKind::Modify).collect::<Vec<_>>();
+        let (diffed, shown, _) = quick_diff_state(&workbench, cx);
+        assert_eq!(shown, [(ChangeKind::Modify, 2003)]);
+        // Each `x` line goes, in one edit: 1001 replaces at one version.
+        workbench.update_in(cx, |workbench, _, cx| {
+            let editor = workbench.editors.active_mut().unwrap();
+            let edits = (0..1001).map(|index| (crate::editor::Position::new(2 * index, 0), crate::editor::Position::new(2 * index + 1, 0), String::new(), false)).collect();
+            let change = editor.execute_edits(edits, None, crate::editor::EditReason::ApplyEdits);
+            workbench.editor_content_changed(change, crate::workbench::model_events::Cursor::model_change(), cx);
+        });
+        let (version, shown, changes) = quick_diff_state(&workbench, cx);
+        // The original still has the `x` lines, which now show as deleted; the changed last line is line 1002.
+        assert_eq!((modified(shown), modified(changes)), (vec![(ChangeKind::Modify, 1002)], vec![(ChangeKind::Modify, 1002)]));
+        assert!(version > diffed);
     }
 
     #[test]

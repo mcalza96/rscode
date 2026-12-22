@@ -662,7 +662,7 @@ fn inline_diff(original: &OpenEditor, modified: &OpenEditor) -> diff::LinesDiff 
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::super::quick_diff::{QuickDiff, QuickDiffKind};
     use super::*;
 
@@ -705,7 +705,7 @@ mod tests {
 
     /// A window with `a.txt` holding `text` open, the quick diffs of `originals` (index ref, text, kind, provider id)
     /// computed for it.
-    fn quick_diff_window<'a>(cx: &'a mut gpui::TestAppContext, name: &str, text: &str, originals: &[(&str, &str, QuickDiffKind, &str)]) -> (gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext) {
+    pub(in crate::workbench::editor_view) fn quick_diff_window<'a>(cx: &'a mut gpui::TestAppContext, name: &str, text: &str, originals: &[(&str, &str, QuickDiffKind, &str)]) -> (gpui::Entity<Workbench>, &'a mut gpui::VisualTestContext) {
         use std::path::Path;
         let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
         let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();

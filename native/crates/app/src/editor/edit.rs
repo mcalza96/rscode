@@ -62,7 +62,7 @@ pub enum EditReason {
 }
 
 /// How many replaces a model keeps for its other editors to follow (`sync_with_model`).
-const MAX_LOGGED_EDITS: usize = 1000;
+pub(super) const MAX_LOGGED_EDITS: usize = 1000;
 pub(super) const TYPED: EditReason = EditReason::Cursor { kind: "type", detailed_source: "keyboard" };
 
 pub(super) fn command(id: &'static str) -> EditReason {

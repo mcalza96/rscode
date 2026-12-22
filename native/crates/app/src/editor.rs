@@ -949,9 +949,12 @@ impl TextModel {
         self.host_reference_length = self.document.lines.iter().map(String::len).sum::<usize>() + self.document.lines.len().saturating_sub(1) * self.document.eol.len();
     }
 
-    /// The replaces made since `version`, as (start, end, new end), or `None` when the log no longer reaches back.
+    /// The replaces made since `version`, as (start, end, new end), or `None` when the log may no longer hold every
+    /// one of them: it starts after `version`, or it is full and starts at `version`, whose first replaces it may have
+    /// dropped (an edit of more than `MAX_LOGGED_EDITS` replaces, such as a Replace All, logs them all at one version).
     pub(crate) fn edits_since(&self, version: u32) -> Option<impl Iterator<Item = (Position, Position, Position)> + '_> {
-        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first <= version);
+        let full = self.edits.len() >= edit::MAX_LOGGED_EDITS;
+        let logged = version == self.version_id || self.edits.first().is_some_and(|(first, ..)| *first < version || (*first == version && !full));
         logged.then(|| self.edits.iter().filter(move |(edit_version, ..)| *edit_version >= version).map(|&(_, start, end, new_end, _)| (start, end, new_end)))
     }
 }

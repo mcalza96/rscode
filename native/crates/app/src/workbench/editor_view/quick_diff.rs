@@ -566,14 +566,16 @@ impl Workbench {
     }
 
     /// formatModified.ts `getModifiedRanges` diffs the model as it is now (`computeDirtyDiff`): the stored changes
-    /// when no edit came after them, else a diff of the current text. `None` without a quick diff.
+    /// when no edit came after them, else a diff of the current text. `None` without a quick diff. With an original
+    /// no longer loaded the text cannot be diffed, and the stored changes are from before the edit: no changed lines,
+    /// as `getModifiedRanges` answers when `canComputeDirtyDiff` says no.
     pub(in crate::workbench) fn current_quick_diff_line_changes(&self, editor: &OpenEditor) -> Option<Vec<QuickDiffChange>> {
         let entry = self.quick_diff_entry(editor).filter(|entry| !entry.quick_diffs.is_empty())?;
         if entry.changes_version == editor.text_model().version_id {
             return Some(entry.changes.clone());
         }
         let key = (editor.document().scheme.clone(), editor.document().path.clone());
-        Some(self.compute_quick_diff_of(&key).map_or_else(|| entry.changes.clone(), |(changes, _)| changes))
+        Some(self.compute_quick_diff_of(&key).map_or_else(Vec::new, |(changes, _)| changes))
     }
 
     /// quickDiffService.ts `getQuickDiffs`: each provider in order, a contributed one only when its selector scores
@@ -1294,6 +1296,21 @@ mod tests {
         workbench.update_in(cx, |workbench, window, cx| workbench.run_quick_diff_action("test.quickDiffAction", window, cx));
         assert_eq!(sent.get(), 0);
         assert!(workbench.read_with(cx, |workbench, _| workbench.quick_diffs.widget.is_some()));
+    }
+
+    /// Format Modified Lines after an edit with an original that is no longer loaded finds no changed lines, as
+    /// formatModified.ts does when it cannot diff, and not the lines the last diff found before the edit.
+    #[gpui::test]
+    fn the_modified_lines_after_an_edit_without_the_original_are_none(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = super::super::quick_diff_widget::tests::quick_diff_window(cx, "format-unloaded", "one\nTWO\nthree", &[("HEAD", "one\ntwo\nthree", QuickDiffKind::Primary, "git")]);
+        quick_diff_state(&workbench, cx);
+        edit(&workbench, cx, (0, 0), (0, 0), "zero\n");
+        quick_diff_state(&workbench, cx);
+        let changes = workbench.update_in(cx, |workbench, _, _| {
+            workbench.quick_diffs.entries.values_mut().for_each(|entry| entry.quick_diffs[0].original.path = std::path::PathBuf::from("/not-loaded"));
+            workbench.current_quick_diff_line_changes(workbench.editors.active().unwrap()).map(|changes| changes.iter().map(|change| change.start).collect::<Vec<_>>())
+        });
+        assert_eq!(changes, Some(vec![]));
     }
 
     #[test]

@@ -4,7 +4,7 @@
 use gpui::{AnyElement, ClickEvent, Context, Div, PathBuilder, Window, canvas, div, point, prelude::*, px};
 use serde_json::{Value, json};
 
-use super::quick_diff::{ChangeKind, QuickDiffChange};
+use super::quick_diff::{ChangeKind, QuickDiffChange, Refresh};
 use super::{EditorMetrics, LineNumbers, Workbench};
 use crate::editor::Reveal;
 use crate::workbench::model_events::Cursor;
@@ -20,7 +20,7 @@ const FRAME_WIDTH: f32 = 1.;
 /// The shown widget: its zone in the editor of `model_id`, the change it shows, and the inline diff its embedded
 /// editor (`EditorGroup::peek_editor`, `PeekOwner::QuickDiff`) draws.
 pub(in crate::workbench) struct PeekWidget {
-    model_id: u32,
+    pub(super) model_id: u32,
     zone_id: u32,
     pub(super) index: usize,
     /// `providerId`: the quick diff of the shown change, an index into the entry's quick diffs.
@@ -610,8 +610,9 @@ impl Workbench {
 
     /// `QuickDiffWidgetActionRunner.run`: the action with the peek's arguments, then the widget closes.
     /// A diff the action runs first (`diff_waiting_quick_diff`) sends the changes of the text as it is; when that
-    /// diff no longer finds the shown change as the peek showed it (`same_change`), the
-    /// peek shows what it found and the action does not run, as it would act on lines the user did not see.
+    /// diff no longer finds the shown change as the peek showed it (`same_change`), the peek shows what it found
+    /// and the action does not run, as it would act on lines the user did not see; nor does it while the diff cannot
+    /// run (`Refresh::Blocked`).
     pub(super) fn run_quick_diff_action(&mut self, command: &str, window: &mut Window, cx: &mut Context<Self>) {
         let shown = |workbench: &Self| {
             let widget = workbench.quick_diffs.widget.as_ref()?;
@@ -619,8 +620,11 @@ impl Workbench {
             workbench.quick_diff_changes(editor).get(widget.index).copied()
         };
         let before = shown(self);
-        if self.diff_waiting_quick_diff(false, cx) && !before.zip(shown(self)).is_some_and(|(before, after)| same_change(&before, &after)) {
-            return;
+        match self.diff_waiting_quick_diff(false, cx) {
+            Refresh::Current => {}
+            Refresh::Diffed if before.zip(shown(self)).is_some_and(|(before, after)| same_change(&before, &after)) => {}
+            // While the originals are asked for again the changes are from before an edit, so the action waits.
+            Refresh::Blocked | Refresh::Diffed => return,
         }
         let Some(args) = self.quick_diff_action_args() else { return };
         drop(self.execute_command(command, args, window, cx));

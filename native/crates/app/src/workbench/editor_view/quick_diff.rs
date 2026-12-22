@@ -120,6 +120,15 @@ pub(super) struct Entry {
     pub(super) diff_soon: Option<(u32, Task<()>)>,
 }
 
+/// What `diff_waiting_quick_diff` found: the changes were of the text as it is, it diffed the text, or it could not,
+/// as the originals are asked for again, and the changes are from before an edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Refresh {
+    Current,
+    Diffed,
+    Blocked,
+}
+
 #[derive(Default)]
 pub struct QuickDiffs {
     pub(super) entries: HashMap<(String, PathBuf), Entry>,
@@ -481,24 +490,27 @@ impl Workbench {
     /// An action on the changes of the active editor's model, or with `active` false the pane editor's (a gutter
     /// click, going to a change, the peek and its actions), finds those of its text as it is: an edit still waiting
     /// for `DIFF_DELAY`, or not yet drawn, is diffed first, so the action goes where the gutter draws. The peek stays
-    /// on the change it showed (`keep_quick_diff_widget`), for the action to step from. True when it diffed.
-    /// quickDiffModel.ts acts on the last diff's `changes`, which Monaco clamps to the model.
-    pub(super) fn diff_waiting_quick_diff(&mut self, active: bool, cx: &mut Context<Self>) -> bool {
+    /// on the change it showed (`keep_quick_diff_widget`), for the action to step from. quickDiffModel.ts acts on the
+    /// last diff's `changes`, which Monaco clamps to the model.
+    pub(super) fn diff_waiting_quick_diff(&mut self, active: bool, cx: &mut Context<Self>) -> Refresh {
         let editor = if active { self.editors.active() } else { self.editors.pane_editor() };
-        let Some((key, model_id)) = editor.map(|editor| ((editor.document().scheme.clone(), editor.document().path.clone()), editor.model_id)) else { return false };
+        let Some((key, model_id)) = editor.map(|editor| ((editor.document().scheme.clone(), editor.document().path.clone()), editor.model_id)) else { return Refresh::Current };
         let generation = self.quick_diffs.generation;
-        let Some(entry) = self.quick_diffs.entries.get(&key) else { return false };
-        if entry.pending || entry.generation != Some(generation) {
-            return false;
+        let Some(entry) = self.quick_diffs.entries.get(&key) else { return Refresh::Current };
+        let versions = self.quick_diff_versions(&key);
+        if versions.as_ref() == Some(&entry.versions) {
+            return Refresh::Current;
         }
-        let Some(versions) = self.quick_diff_versions(&key).filter(|versions| *versions != entry.versions) else { return false };
+        // The originals are asked for again, or one is not loaded: the changes are from before the edit.
+        let Some(versions) = versions.filter(|_| !entry.pending && entry.generation == Some(generation)) else { return Refresh::Blocked };
         self.diff_quick_diff_of(&key, versions, false, cx);
         self.notify_editor_parts(Some(model_id), cx);
-        true
+        Refresh::Diffed
     }
 
-    /// quickDiffModel.ts `diff` and `setChanges`: the model's changes against each original at `versions`.
     /// With `follow_widget` false the peek stays on the change it showed (`diff_waiting_quick_diff`).
+    /// Only the peek of this model follows the new changes: a diff that waited for its edit can run while another
+    /// file's peek is open.
     fn diff_quick_diff_of(&mut self, key: &(String, PathBuf), versions: Vec<u32>, follow_widget: bool, cx: &mut Context<Self>) {
         let Some(changes) = self.compute_quick_diff_of(key) else { return };
         let (changes, all_changes) = changes;
@@ -513,6 +525,10 @@ impl Workbench {
         entry.diff_soon = None;
         let old_changes = std::mem::replace(&mut entry.changes, changes);
         self.send_diff_information();
+        let model_id = self.editors.model(&key.0, &key.1).map(|model| model.model_id);
+        if self.quick_diffs.widget.as_ref().is_none_or(|widget| Some(widget.model_id) != model_id) {
+            return;
+        }
         match follow_widget {
             true => self.follow_quick_diff_widget(Some(old_changes), cx),
             false => self.keep_quick_diff_widget(&old_changes, cx),
@@ -1210,6 +1226,74 @@ mod tests {
         edit(&workbench, cx, (line, 0), (line, text.chars().count()), &text.to_lowercase());
         workbench.update_in(cx, |workbench, window, cx| workbench.run_quick_diff_action("test.quickDiffAction", window, cx));
         assert_eq!(sent.borrow().len(), 1);
+    }
+
+    /// Opens `name` beside the window's first file, pinned and active, with one primary quick diff against `original`.
+    fn open_second_file(workbench: &gpui::Entity<Workbench>, cx: &mut gpui::VisualTestContext, name: &str, text: &str, original: &str) {
+        workbench.update_in(cx, |workbench, window, cx| {
+            let dir = workbench.editors.active().unwrap().document().path.parent().unwrap().to_path_buf();
+            let file = dir.join(name);
+            std::fs::write(&file, text).unwrap();
+            workbench.open_file(file.clone(), true, window, cx);
+            let uri = json!({ "scheme": "git", "path": file.to_string_lossy(), "query": "{\"ref\":\"HEAD\"}" });
+            workbench.try_open_document(&uri, &Value::Null, &json!(original), false, cx).unwrap();
+            let (scheme, path) = crate::workbench::host_requests::uri_parts(&uri).map(|(scheme, path)| (scheme.to_string(), path)).unwrap();
+            let quick_diffs = vec![QuickDiff { id: "git".into(), label: "Git".into(), kind: QuickDiffKind::Primary, original: Side { scheme, path } }];
+            let entry = Entry { quick_diffs, generation: Some(workbench.quick_diffs.generation), ..Default::default() };
+            workbench.quick_diffs.entries.insert(("file".into(), file), entry);
+        });
+        quick_diff_state(workbench, cx);
+    }
+
+    /// The diff an edit of one file waits for touches only that file's peek: when it runs after another file's peek
+    /// opened, that peek and its editor's cursor stay where they are.
+    #[gpui::test]
+    fn the_wait_of_one_file_leaves_the_peek_of_another_where_it_is(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = super::super::quick_diff_widget::tests::quick_diff_window(cx, "two-files", "ONE\ntwo\nthree", &[("HEAD", "one\ntwo\nthree", QuickDiffKind::Primary, "git")]);
+        quick_diff_state(&workbench, cx);
+        // An edit of `a.txt` that waits for its diff: a line typed above its change.
+        edit(&workbench, cx, (0, 0), (0, 0), "zero\n");
+        quick_diff_state(&workbench, cx);
+        open_second_file(&workbench, cx, "b.txt", "a\nB\nc\nD", "a\nb\nc\nd");
+        run(&workbench, cx, "editor.action.dirtydiff.next");
+        let peek = peek_state(&workbench, cx);
+        assert_eq!(peek, (Some(0), 1));
+        cx.executor().advance_clock(DIFF_DELAY);
+        cx.run_until_parked();
+        assert_eq!(peek_state(&workbench, cx), peek);
+        // `a.txt` has its new diff all the same: its changes are for its text as it is.
+        let a_diffed = workbench.read_with(cx, |workbench, _| {
+            let (key, entry) = workbench.quick_diffs.entries.iter().find(|(key, _)| key.1.ends_with("a.txt")).unwrap();
+            entry.changes_version == workbench.editors.model(&key.0, &key.1).unwrap().text_model().version_id
+        });
+        assert!(a_diffed);
+    }
+
+    /// A peek action runs nothing while the originals are asked for again after an edit: the diff cannot run, and
+    /// the changes it would send are from before the edit.
+    #[gpui::test]
+    fn a_peek_action_waits_while_the_originals_are_asked_for_again(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = super::super::quick_diff_widget::tests::quick_diff_window(cx, "peek-pending", "one\nTWO\nthree", &[("HEAD", "one\ntwo\nthree", QuickDiffKind::Primary, "git")]);
+        let sent = std::rc::Rc::new(std::cell::Cell::new(0));
+        let record = sent.clone();
+        workbench.update_in(cx, |workbench, _, _| {
+            workbench.commands.register("test.quickDiffAction", move |_, _, _, _| {
+                record.set(record.get() + 1);
+                Outcome::done()
+            });
+        });
+        quick_diff_state(&workbench, cx);
+        run(&workbench, cx, "editor.action.dirtydiff.next");
+        edit(&workbench, cx, (0, 0), (0, 0), "zero\n");
+        quick_diff_state(&workbench, cx);
+        // A source control change: the originals are asked for again, and the entry waits for them.
+        workbench.update_in(cx, |workbench, _, _| {
+            workbench.quick_diffs.generation += 1;
+            workbench.quick_diffs.entries.values_mut().for_each(|entry| entry.pending = true);
+        });
+        workbench.update_in(cx, |workbench, window, cx| workbench.run_quick_diff_action("test.quickDiffAction", window, cx));
+        assert_eq!(sent.get(), 0);
+        assert!(workbench.read_with(cx, |workbench, _| workbench.quick_diffs.widget.is_some()));
     }
 
     #[test]

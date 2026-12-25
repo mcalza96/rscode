@@ -535,7 +535,7 @@ impl Workbench {
         (entry.diffing, entry.next) = (false, None);
         self.move_quick_diff_changes(key);
         self.send_diff_information();
-        self.follow_quick_diff_widget(Some(old_changes), cx);
+        self.follow_quick_diff_widget(Some((key, old_changes)), cx);
         let model_id = self.editors.model(&key.0, &key.1).map(|model| model.model_id);
         self.notify_editor_parts(model_id, cx);
     }

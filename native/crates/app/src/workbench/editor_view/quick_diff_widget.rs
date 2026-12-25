@@ -356,10 +356,11 @@ impl Workbench {
     /// The controller's listeners, run when the quick diff updates: another model closes the widget
     /// (`onDidChangeModel`); new changes move it on when they start at or before the shown one, else redraw it
     /// (`onDidModelChange`), and the embedded editor's diff follows the edit.
-    pub(in crate::workbench) fn follow_quick_diff_widget(&mut self, old_changes: Option<Vec<QuickDiffChange>>, cx: &mut Context<Self>) {
+    pub(in crate::workbench) fn follow_quick_diff_widget(&mut self, diffed: Option<(&(String, std::path::PathBuf), Vec<QuickDiffChange>)>, cx: &mut Context<Self>) {
         let Some(widget) = &self.quick_diffs.widget else { return };
         let Some(editor) = self.editors.pane_editor().filter(|editor| editor.model_id == widget.model_id) else { return self.close_quick_diff(cx) };
-        let Some(old_changes) = old_changes else { return };
+        let is_shown = |(scheme, path): &(String, std::path::PathBuf)| *scheme == editor.document().scheme && *path == editor.document().path;
+        let Some((_, old_changes)) = diffed.filter(|(key, _)| is_shown(key)) else { return };
         let changes = self.quick_diff_changes(editor).to_vec();
         if changes.is_empty() {
             return self.close_quick_diff(cx);
@@ -718,23 +719,25 @@ mod tests {
         let (sender, _receiver) = std::sync::mpsc::channel();
         let settings = std::sync::Arc::new(std::sync::Mutex::new(config::service::Settings::load(config::registry::Registry::with_extensions(&[]), dir.join("User"), None)));
         let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root.clone(), None, crate::languages::Languages::new(&[]), settings, crate::host_sync::HostSync::new(sender), cx));
-        workbench.update_in(cx, |workbench, window, cx| {
-            workbench.open_file(file.clone(), true, window, cx);
-            let mut quick_diffs = Vec::new();
-            for &(reference, text, kind, id) in originals {
-                let original = json!({ "scheme": "git", "path": file.to_string_lossy(), "query": format!("{{\"ref\":\"{reference}\"}}") });
-                workbench.try_open_document(&original, &Value::Null, &json!(text), false, cx).unwrap();
-                let (scheme, path) = crate::workbench::host_requests::uri_parts(&original).map(|(scheme, path)| (scheme.to_string(), path)).unwrap();
-                quick_diffs.push(QuickDiff { id: id.into(), label: "Git".into(), kind, original: crate::diff_editor::Side { scheme, path } });
-            }
-            let generation = Some(workbench.quick_diffs.generation);
-            let model = std::rc::Rc::downgrade(&workbench.editors.active().unwrap().model);
-            let entry = super::super::quick_diff::Entry { model, quick_diffs, generation, ..Default::default() };
-            workbench.quick_diffs.entries.insert(("file".into(), file.clone()), entry);
-            workbench.update_quick_diff(cx);
-        });
+        workbench.update_in(cx, |workbench, window, cx| open_with_originals(workbench, &file, originals, window, cx));
         cx.run_until_parked();
         (workbench, cx)
+    }
+
+    fn open_with_originals(workbench: &mut Workbench, file: &std::path::Path, originals: &[(&str, &str, QuickDiffKind, &str)], window: &mut Window, cx: &mut Context<Workbench>) {
+        workbench.open_file(file.to_path_buf(), true, window, cx);
+        let mut quick_diffs = Vec::new();
+        for &(reference, text, kind, id) in originals {
+            let original = json!({ "scheme": "git", "path": file.to_string_lossy(), "query": format!("{{\"ref\":\"{reference}\"}}") });
+            workbench.try_open_document(&original, &Value::Null, &json!(text), false, cx).unwrap();
+            let (scheme, path) = crate::workbench::host_requests::uri_parts(&original).map(|(scheme, path)| (scheme.to_string(), path)).unwrap();
+            quick_diffs.push(QuickDiff { id: id.into(), label: "Git".into(), kind, original: crate::diff_editor::Side { scheme, path } });
+        }
+        let generation = Some(workbench.quick_diffs.generation);
+        let model = std::rc::Rc::downgrade(&workbench.editors.active().unwrap().model);
+        let entry = super::super::quick_diff::Entry { model, quick_diffs, generation, ..Default::default() };
+        workbench.quick_diffs.entries.insert(("file".into(), file.to_path_buf()), entry);
+        workbench.update_quick_diff(cx);
     }
 
     /// quickDiffModel.ts `_diffDelayer`: a diff waits 200 ms after the last edit; until then the changes move with the
@@ -831,6 +834,28 @@ mod tests {
         // From line 8 the only visible earlier change is hidden, so it falls back to the last change, as upstream.
         assert_eq!(run("workbench.action.editor.previousChange", cx), None);
         assert_eq!(workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().selection().head.line), 7);
+    }
+
+    /// quickDiffWidget.ts follows its own `QuickDiffModel`: the late diff of another file leaves the peek and the cursor.
+    #[gpui::test]
+    fn the_diff_of_one_file_leaves_the_peek_of_another(cx: &mut gpui::TestAppContext) {
+        let (workbench, cx) = quick_diff_window(cx, "two-files", "ONE\ntwo", &[("", "one\ntwo", QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let first = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
+        let second = first.with_file_name("b.txt");
+        std::fs::write(&second, "a\nB\nc\nD").unwrap();
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.editors.active_mut().unwrap().type_text("zero\n").unwrap();
+            workbench.update_quick_diff(cx);
+            open_with_originals(workbench, &second, &[("", "a\nb\nc\nd", QuickDiffKind::Primary, "git.quickDiffProvider")], window, cx);
+        });
+        cx.run_until_parked();
+        workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.dirtydiff.next", Vec::new(), window, cx)));
+        let peek = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.quick_diffs.widget.as_ref().map(|widget| widget.index), workbench.editors.active().unwrap().selection().head.line));
+        let changes = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.quick_diffs.entries[&("file".to_string(), first.clone())].changes[0].start);
+        assert_eq!((peek(cx), changes(cx)), ((Some(0), 1), 2));
+        cx.executor().advance_clock(std::time::Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!((peek(cx), changes(cx)), ((Some(0), 1), 1), "the first file has its new diff, the second its peek");
     }
 
     /// quickDiffWidget.ts `_fillBody`: the body is an inline diff editor of the file's own model, the deleted lines in

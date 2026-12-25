@@ -839,7 +839,7 @@ mod tests {
     /// quickDiffWidget.ts follows its own `QuickDiffModel`: the late diff of another file leaves the peek and the cursor.
     #[gpui::test]
     fn the_diff_of_one_file_leaves_the_peek_of_another(cx: &mut gpui::TestAppContext) {
-        let (workbench, cx) = quick_diff_window(cx, "two-files", "ONE\ntwo", &[("", "one\ntwo", QuickDiffKind::Primary, "git.quickDiffProvider")]);
+        let (workbench, cx) = quick_diff_window(cx, "two-files", "one\ntwo\nTHREE", &[("", "one\ntwo\nthree", QuickDiffKind::Primary, "git.quickDiffProvider")]);
         let first = workbench.read_with(cx, |workbench, _| workbench.editors.active().unwrap().document().path.clone());
         let second = first.with_file_name("b.txt");
         std::fs::write(&second, "a\nB\nc\nD").unwrap();
@@ -851,11 +851,11 @@ mod tests {
         cx.run_until_parked();
         workbench.update_in(cx, |workbench, window, cx| drop(workbench.execute_command("editor.action.dirtydiff.next", Vec::new(), window, cx)));
         let peek = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| (workbench.quick_diffs.widget.as_ref().map(|widget| widget.index), workbench.editors.active().unwrap().selection().head.line));
-        let changes = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.quick_diffs.entries[&("file".to_string(), first.clone())].changes[0].start);
-        assert_eq!((peek(cx), changes(cx)), ((Some(0), 1), 2));
+        let changes = |cx: &mut gpui::VisualTestContext| workbench.read_with(cx, |workbench, _| workbench.quick_diffs.entries[&("file".to_string(), first.clone())].changes.len());
+        assert_eq!((peek(cx), changes(cx)), ((Some(0), 1), 1));
         cx.executor().advance_clock(std::time::Duration::from_millis(200));
         cx.run_until_parked();
-        assert_eq!((peek(cx), changes(cx)), ((Some(0), 1), 1), "the first file has its new diff, the second its peek");
+        assert_eq!((peek(cx), changes(cx)), ((Some(0), 1), 2), "the first file has its new diff, the second its peek");
     }
 
     /// quickDiffWidget.ts `_fillBody`: the body is an inline diff editor of the file's own model, the deleted lines in

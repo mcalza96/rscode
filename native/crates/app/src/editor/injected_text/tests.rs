@@ -34,6 +34,18 @@ fn a_click_on_an_injection_goes_to_its_column() {
 }
 
 #[test]
+fn mouse_visible_maps_injections_to_model_columns_and_keeps_the_overflow() {
+    // "ab" + "abc" (3 columns wide) + "cd": layout x 6 is the model boundary after `c`, column 3.
+    let layout = LineLayout::new("abcd", 4, [(2, 3., "abc")]);
+    assert_eq!(layout.mouse_visible(3.), 2., "on the injection");
+    assert_eq!(layout.mouse_visible(6.), 3.);
+    assert_eq!(layout.mouse_visible(7.), 7., "at the rendered line's end");
+    assert_eq!(layout.mouse_visible(8.), 8., "past the rendered line's end");
+    // A tab snaps once to the boundary past its midpoint, not through the rounded pointer column.
+    assert_eq!(LineLayout::new("\ta", 4, []).mouse_visible(2.2), 4.);
+}
+
+#[test]
 fn a_hover_takes_the_char_under_the_mouse() {
     // "ab" + "abc" (3 columns wide) + "cd": a hover x on a char's right half stays on that char.
     let layout = LineLayout::new("abcd", 4, [(2, 3., "abc")]);
@@ -41,6 +53,19 @@ fn a_hover_takes_the_char_under_the_mouse() {
     assert_eq!(layout.model_x(3.), 2.);
     assert_eq!(layout.model_x(5.5), 2.5);
     assert_eq!(layout.model_x(9.), 6.);
+}
+
+#[test]
+fn hidden_text_takes_no_room() {
+    // `t('ab')` with "xyz" drawn in place of the hidden "ab".
+    let layout = LineLayout::new("t('ab')", 4, [(3, 3., "xyz")]).hiding(vec![Range { start: 3, end: 5 }]);
+    assert_eq!((layout.char_x(3), layout.x(5), layout.width()), (6., 6., 8.));
+    assert_eq!(layout.injection_x().collect::<Vec<_>>(), [(0, 3.)]);
+    assert_eq!(layout.range(3, 5), (6., 6.));
+    // A click on the drawn text goes to the hidden text's start, one right of it to the first char shown after it.
+    assert_eq!((layout.column_at(4.), layout.column_at(6.2), layout.column_at(6.8)), (3, 5, 6));
+    // A hover on the drawn text takes the hidden text's start, one after it the char under the mouse.
+    assert_eq!((layout.model_x(4.), layout.model_x(6.5), layout.model_x(9.)), (3., 5.5, 8.));
 }
 
 #[test]

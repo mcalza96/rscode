@@ -240,14 +240,21 @@ impl Workbench {
             self.restore_product_icon_theme();
         }
         if ["workbench.colorCustomizations", "editor.tokenColorCustomizations", "editor.semanticTokenColorCustomizations"].iter().any(|key| affects(change, key)) {
-            self.customize_theme();
+            self.customize_theme(cx);
             self.semantic_tokens_settings_changed(true, cx);
             // themeService.ts fires `onDidColorThemeChange` for customizations too.
             self.host.send_color_theme(self.theme.kind);
             self.host.send_syntax_highlighting_theme_changed();
         }
+        if ["window.glass.opacity", "window.glass.blur"].iter().any(|key| affects(change, key)) {
+            self.customize_theme(cx);
+        }
         if affects(change, crate::languages::PREFER_TREE_SITTER) {
             self.refresh_tokenizations(cx);
+        }
+        // workspaceWatcher.ts `onDidChangeConfiguration`.
+        if ["files.watcherExclude", "files.watcherInclude"].iter().any(|key| affects(change, key)) {
+            self.start_file_watcher(cx);
         }
         // filesConfigurationService.ts `onDidChangeReadonly` on the `files.readonly*` settings.
         if ["files.readonlyInclude", "files.readonlyExclude", "files.readonlyFromPermissions"].iter().any(|key| affects(change, key)) {
@@ -324,6 +331,9 @@ impl Workbench {
             self.update_local_history_timeline_registration();
             let source = crate::timeline::LOCAL_HISTORY_SOURCE.to_string();
             self.load_timeline(true, Some(vec![source]), super::timeline_view::TRIGGER_AUTOMATIC, cx);
+        }
+        if affects(change, "terminal.integrated") {
+            self.configure_terminals();
         }
         if affects(change, "editor.defaultFormatter") {
             self.refresh_language_status(cx);

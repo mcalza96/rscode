@@ -43,12 +43,15 @@ fn line_match_remove() {
 #[test]
 fn adding_a_raw_match_adds_a_file_match_with_line_matches() {
     let mut result = SearchResult::default();
-    result.add(0, Path::new("/root/1"), &[text_search_match("preview 1", one_line(1, 1, 4)), text_search_match("preview 1", one_line(1, 4, 11)), text_search_match("preview 2", one_line(1, 0, 1))]);
+    let mut grouped = text_search_match("preview 1", one_line(1, 1, 4));
+    grouped["rangeLocations"].as_array_mut().unwrap().push(text_search_match("preview 1", one_line(1, 4, 9))["rangeLocations"][0].clone());
+    result.add(0, Path::new("/root/1"), &[grouped, text_search_match("preview 2", one_line(1, 0, 1))]);
     assert_eq!(result.count(), 3);
     assert_eq!(result.files.len(), 1);
     let matches = &result.files[0].matches;
+    assert!(std::ptr::eq(matches[1].text(), matches[2].text()));
     let summary: Vec<(&str, SearchRange)> = matches.iter().map(|found| (found.text(), found.range)).collect();
-    assert_eq!(summary, vec![("preview 2", one_line(1, 0, 1)), ("preview 1", one_line(1, 1, 4)), ("preview 1", one_line(1, 4, 11))]);
+    assert_eq!(summary, vec![("preview 2", one_line(1, 0, 1)), ("preview 1", one_line(1, 1, 4)), ("preview 1", one_line(1, 4, 9))]);
 }
 
 #[test]
@@ -215,6 +218,20 @@ fn case_operations() {
 }
 
 #[test]
+fn case_operations_consume_the_remaining_capture_once() {
+    assert_eq!(pattern(r"\L$1", "(ΟΣ)", true).replace_string("ΟΣ", false).as_deref(), Some("ος"));
+    assert_eq!(pattern(r"\u\L$1", "(aΟΣ)", true).replace_string("aΟΣ", false).as_deref(), Some("Aος"));
+    assert_eq!(pattern(r"\U\U\U$1-\l$2", "(a)(B)", true).replace_string("aB", false).as_deref(), Some("A-b"));
+}
+
+#[test]
+fn case_operations_count_utf16_units_without_splitting_a_surrogate_pair() {
+    for (replace, expected) in [(r"\u\u$1", "𐐨abc"), (r"\u\U$1", "𐐨ABC"), (r"\u\u\u$1", "𐐨Abc"), (r"\U$1", "𐐀ABC")] {
+        assert_eq!(pattern(replace, "(𐐨abc)", true).replace_string("𐐨abc", false).as_deref(), Some(expected));
+    }
+}
+
+#[test]
 fn case_operations_no_false_positive() {
     assert_eq!(pattern("\\left $1", "(pattern)", true).replace_string("pattern", false).as_deref(), Some("\\left pattern"));
     assert_eq!(pattern("\\hi \\left $1", "(pattern)", true).replace_string("pattern", false).as_deref(), Some("\\hi \\left pattern"));
@@ -307,6 +324,69 @@ fn model_context_lines() {
     assert_eq!(model_context(&[1], 1), vec![1, 3]);
     assert_eq!(model_context(&[1, 2], 1), vec![1, 4]);
     assert_eq!(model_context(&[0, 99], 1), vec![2, 99]);
+}
+
+/// The query of the Search view for `text` in `folder` with the default settings, and the same with one setting changed.
+fn folder_query(folder: &Path, text: &str, changed: (&str, Value)) -> Query {
+    let settings = json!({
+        "files.exclude": { "**/.git": true, "**/.svn": true, "**/.hg": true, "**/.jj": true },
+        "search.exclude": { "**/node_modules": true },
+        "search.useIgnoreFiles": true,
+        "search.useParentIgnoreFiles": false,
+        "search.useGlobalIgnoreFiles": false,
+        "search.followSymlinks": true,
+    });
+    let setting = |_: &Path, key: &str| if key == changed.0 { changed.1.clone() } else { settings[key].clone() };
+    search::query::text_query(&json!({ "pattern": text }), &[folder.to_path_buf()], &json!({}), &setting)
+}
+
+#[test]
+fn a_search_is_watched_when_every_change_in_its_folders_is_heard() {
+    let root = std::env::temp_dir().join(format!("code-gpui-search-watches-{}", std::process::id()));
+    let default_excludes = [".git/objects/**", "*/.git/subtree-cache/**", "**/.hg/store/**"].map(str::to_string);
+    let mut watcher = Watcher::new(|_| {}).unwrap();
+    for (id, folder) in ["default", "user", "sub"].into_iter().enumerate() {
+        std::fs::create_dir_all(root.join(folder).join("src")).unwrap();
+        let user = (folder == "user").then(|| "**/build/**".to_string());
+        watcher.watch(id as u64, &root.join(folder), folder != "sub", &[&default_excludes[..], user.as_slice()].concat()).unwrap();
+    }
+    let watched = |folder: &str, setting: &str, value: Value| search_watches(&folder_query(&root.join(folder), "alpha", (setting, value)), &watcher).is_some();
+    assert!(watched("default", "", Value::Null));
+    assert!(!watched("user", "", Value::Null), "a user value in files.watcherExclude");
+    assert!(!watched("sub", "", Value::Null), "not watched below the folder");
+    assert!(!watched("default/src", "", Value::Null) && !watched("other", "", Value::Null), "no watch of its own");
+    assert!(!watched("default", "files.exclude", json!({ "**/.git": false, "**/.hg": true })), ".git/objects is searched");
+    assert!(!watched("default", "search.useParentIgnoreFiles", json!(true)), "an ignore file above the folder");
+    assert!(!watched("default", "search.useGlobalIgnoreFiles", json!(true)), "the user's ignore file");
+
+    let mut both = folder_query(&root.join("default"), "alpha", ("", Value::Null));
+    both.folder_queries.extend(folder_query(&root.join("user"), "alpha", ("", Value::Null)).folder_queries);
+    assert_eq!(search_watches(&both, &watcher), None, "every folder has to be watched");
+    drop(watcher);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn a_typed_search_takes_the_files_of_the_last_one_only_while_nothing_changed() {
+    let folder = std::env::temp_dir().join(format!("code-gpui-last-search-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let mut watcher = Watcher::new(|_| {}).unwrap();
+    watcher.watch(1, &folder, true, &[]).unwrap();
+    let query = |text: &str| folder_query(&folder, text, ("", Value::Null));
+    let watches = search_watches(&query("alph"), &watcher);
+    let files = || Some(vec![vec!["a.txt".to_string()]]);
+    let last = |watches: &Option<Vec<FolderWatch>>, files| LastSearch { query: query("alph"), watches: watches.clone(), files };
+    assert_eq!(last(&watches, files()).files_for(&query("alpha"), &watches), files());
+    assert_eq!(last(&watches, files()).files_for(&query("beta"), &watches), None, "another text");
+    assert_eq!(last(&watches, None).files_for(&query("alpha"), &watches), None, "it did not end");
+    assert_eq!(last(&None, files()).files_for(&query("alpha"), &None), None, "never watched");
+    assert_eq!(last(&None, files()).files_for(&query("alpha"), &watches), None, "watched since");
+    assert_eq!(last(&watches, files()).files_for(&query("alpha"), &None), None, "no longer watched");
+    watcher.unwatch(1);
+    watcher.watch(2, &folder, true, &[]).unwrap();
+    assert_eq!(last(&watches, files()).files_for(&query("alpha"), &search_watches(&query("alpha"), &watcher)), None, "another watch");
+    drop(watcher);
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]

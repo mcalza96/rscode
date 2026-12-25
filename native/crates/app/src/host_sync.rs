@@ -167,8 +167,8 @@ impl HostSync {
         &self.editors
     }
 
-    /// Sends what changed in `group` since the last call: activation for new languages, the document
-    /// and editor delta, the options that changed, then the tab model. `options` are a text editor's
+    /// Sends what changed in `group` since the last call: activation for new languages, the tab model, the
+    /// document and editor delta, then the options that changed. `options` are a text editor's
     /// `ITextEditorConfiguration` as the workbench draws it (`options`); `readonly` is `isDocumentReadonly`, asked of added documents only.
     pub fn send_changes(&mut self, group: &EditorGroup, options: &dyn Fn(&OpenEditor) -> Value, readonly: &dyn Fn(&OpenEditor) -> bool) {
         let open: Vec<(&OpenEditor, String)> = group.all_editors().filter(|editor| self.is_document(editor)).map(|editor| (editor, editor.document().uri_string())).collect();
@@ -188,6 +188,9 @@ impl HostSync {
             }
         }
 
+        // Upstream's tabs change before its editors: an extension that reads the active tab in
+        // `onDidChangeActiveTextEditor` (TypeScript's ActiveJsTsEditorTracker) finds the new one.
+        self.send_tabs(group);
         let mut delta = serde_json::Map::new();
         if !removed.is_empty() {
             delta.insert("removedDocuments".into(), removed.iter().map(|(_, uri)| uri.clone()).collect());
@@ -255,7 +258,6 @@ impl HostSync {
             self.send("ExtHostEditors", "$acceptEditorPositionData", vec![Value::Object(positions.clone())]);
             self.editor_positions = positions;
         }
-        self.send_tabs(group);
     }
 
     /// One `$acceptTabOperation` per tab that closed, opened, moved or changed, as mainThreadEditorTabs.ts
@@ -987,15 +989,15 @@ mod tests {
         sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);
         let sent = drain(&receiver);
         let methods: Vec<_> = sent.iter().map(|message| message.method).collect();
-        assert_eq!(methods, ["$activateByEvent", "$activateByEvent", "$acceptDocumentsAndEditorsDelta", "$acceptTabOperation"]);
+        assert_eq!(methods, ["$activateByEvent", "$activateByEvent", "$acceptTabOperation", "$acceptDocumentsAndEditorsDelta"]);
         assert_eq!(sent[0].args, [json!("onLanguage:plaintext"), json!(0)]);
-        let delta = &sent[2].args[0];
+        let delta = &sent[3].args[0];
         assert_eq!(delta["addedDocuments"][0]["lines"], json!(["héllo", ""]));
         assert_eq!(delta["addedEditors"][0]["id"], "vs.editor.ICodeEditor:1,$model1");
         assert_eq!(delta["addedEditors"][0]["visibleRanges"][0]["endLineNumber"], 2);
         assert_eq!(delta["newActiveEditor"], "vs.editor.ICodeEditor:1,$model1");
         assert!(delta.get("removedEditors").is_none());
-        let operation = &sent[3].args[0];
+        let operation = &sent[2].args[0];
         assert_eq!((operation["kind"].clone(), operation["index"].clone()), (json!(TAB_OPEN), json!(0)));
         let tab = &operation["tabDto"];
         assert_eq!(tab["id"], "0~default-workbench.editors.files.fileEditorInput-file:///w/a%20b.txt ");
@@ -1007,26 +1009,26 @@ mod tests {
         sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);
         let sent = drain(&receiver);
         let methods: Vec<_> = sent.iter().map(|message| message.method).collect();
-        assert_eq!(methods, ["$acceptDocumentsAndEditorsDelta", "$acceptTabOperation", "$acceptTabOperation"]);
-        let delta = &sent[0].args[0];
+        assert_eq!(methods, ["$acceptTabOperation", "$acceptTabOperation", "$acceptDocumentsAndEditorsDelta"]);
+        let delta = &sent[2].args[0];
         assert_eq!(delta["removedEditors"], json!(["vs.editor.ICodeEditor:1,$model1"]));
         assert_eq!(delta["addedEditors"][0]["selections"][0]["positionColumn"], 3);
-        assert_eq!((sent[1].args[0]["kind"].clone(), sent[1].args[0]["tabDto"]["isActive"].clone()), (json!(TAB_UPDATE), json!(false)));
-        assert_eq!((sent[2].args[0]["kind"].clone(), sent[2].args[0]["index"].clone()), (json!(TAB_OPEN), json!(1)));
-        assert_eq!(sent[2].args[0]["tabDto"]["isPreview"], true);
+        assert_eq!((sent[0].args[0]["kind"].clone(), sent[0].args[0]["tabDto"]["isActive"].clone()), (json!(TAB_UPDATE), json!(false)));
+        assert_eq!((sent[1].args[0]["kind"].clone(), sent[1].args[0]["index"].clone()), (json!(TAB_OPEN), json!(1)));
+        assert_eq!(sent[1].args[0]["tabDto"]["isPreview"], true);
 
         group.close(1);
         sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);
         let sent = drain(&receiver);
-        assert_eq!((sent[1].args[0]["kind"].clone(), sent[1].args[0]["index"].clone()), (json!(TAB_CLOSE), json!(1)));
-        assert_eq!((sent[2].args[0]["kind"].clone(), sent[2].args[0]["tabDto"]["isActive"].clone()), (json!(TAB_UPDATE), json!(true)));
-        let delta = &sent[0].args[0];
+        assert_eq!((sent[0].args[0]["kind"].clone(), sent[0].args[0]["index"].clone()), (json!(TAB_CLOSE), json!(1)));
+        assert_eq!((sent[1].args[0]["kind"].clone(), sent[1].args[0]["tabDto"]["isActive"].clone()), (json!(TAB_UPDATE), json!(true)));
+        let delta = &sent[2].args[0];
         assert_eq!(delta["removedDocuments"][0]["path"], "/w/b.txt");
         assert_eq!(delta["newActiveEditor"], "vs.editor.ICodeEditor:1,$model1");
 
         group.close(0);
         sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);
-        let delta = &drain(&receiver)[0].args[0];
+        let delta = &drain(&receiver)[1].args[0];
         assert_eq!(delta["newActiveEditor"], Value::Null);
         assert!(delta.get("addedEditors").is_none());
     }
@@ -1103,17 +1105,17 @@ mod tests {
         sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);
         let mut sent: Vec<HostMessage> = receiver.try_iter().collect();
         let methods: Vec<_> = sent.iter().map(|message| message.method).collect();
-        assert_eq!(methods, ["$acceptDocumentsAndEditorsDelta", "$acceptEditorPositionData", "$acceptEditorTabModel"]);
+        assert_eq!(methods, ["$acceptEditorTabModel", "$acceptDocumentsAndEditorsDelta", "$acceptEditorPositionData"]);
         // mainThreadEditors.ts `_getTextEditorPositionData`: both editors with their group's column.
-        let mut columns: Vec<Value> = sent.remove(1).args[0].as_object().unwrap().values().cloned().collect();
+        let mut columns: Vec<Value> = sent.remove(2).args[0].as_object().unwrap().values().cloned().collect();
         columns.sort_by_key(|column| column.as_u64());
         assert_eq!(columns, [json!(0), json!(1)]);
-        let delta = &sent[0].args[0];
+        let delta = &sent[1].args[0];
         assert!(delta.get("addedDocuments").is_none());
         assert_eq!(delta["addedEditors"].as_array().unwrap().len(), 1);
         assert_eq!(delta["addedEditors"][0]["editorPosition"], 1);
         assert_eq!(delta["newActiveEditor"], delta["addedEditors"][0]["id"]);
-        let model = &sent[1].args[0];
+        let model = &sent[0].args[0];
         assert_eq!((model[0]["groupId"].clone(), model[0]["isActive"].clone(), model[1]["groupId"].clone(), model[1]["viewColumn"].clone()), (json!(0), json!(false), json!(second), json!(1)));
         assert_eq!(model[1]["tabs"][0]["id"], format!("{second}~default-workbench.editors.files.fileEditorInput-file:///w/a.txt "));
 
@@ -1123,9 +1125,9 @@ mod tests {
         group.columns = Vec::new();
         sync.send_changes(&group, &|editor| options(editor, &crate::default_settings().lock().unwrap(), 1), &|_| false);
         let sent = drain(&receiver);
-        assert_eq!(sent[0].args[0]["removedEditors"].as_array().unwrap().len(), 1);
-        assert!(sent[0].args[0].get("removedDocuments").is_none());
-        assert_eq!(sent[1].method, "$acceptEditorTabModel");
+        assert_eq!(sent[0].method, "$acceptEditorTabModel");
+        assert_eq!(sent[1].args[0]["removedEditors"].as_array().unwrap().len(), 1);
+        assert!(sent[1].args[0].get("removedDocuments").is_none());
     }
 
     /// An edit of the active editor as model_events.rs sends it: the change, then the selection.

@@ -5,8 +5,11 @@
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use search::text_search::SearchRange;
+use files::watcher::{FolderWatch, Watcher};
+use search::query::{FolderQuery, Query};
+use search::text_search::{SearchRange, narrows};
 use serde_json::Value;
 
 use crate::editor::{Position, utf16_column};
@@ -19,7 +22,7 @@ use crate::explorer::compare_file_names;
 pub struct Match {
     /// Where the match is in the file, 0-based lines and UTF-16 columns.
     pub range: SearchRange,
-    preview_lines: Vec<String>,
+    preview_lines: Arc<[String]>,
     preview_range: SearchRange,
 }
 
@@ -51,13 +54,46 @@ pub struct SearchResult {
     pub files: Vec<FileMatch>,
 }
 
+/// The view's last search. One typed after it can only match in the files this one matched in, as long as nothing else
+/// changed; upstream keeps such a list for file searches only (rawSearchService.ts `getCacheRow`).
+pub struct LastSearch {
+    pub query: Query,
+    /// `search_watches` as the search started.
+    pub watches: Option<Vec<FolderWatch>>,
+    /// `Complete::files`, once the search ended.
+    pub files: Option<Vec<Vec<String>>>,
+}
+
 const MAX_PREVIEW_CHARS: usize = 250;
 /// `DEFAULT_MAX_SEARCH_RESULTS`.
 const DEFAULT_MAX_SEARCH_RESULTS: usize = 20000;
 
+impl LastSearch {
+    /// The files `query` can match in; `None` when only a search of the folders tells.
+    pub fn files_for(self, query: &Query, watches: &Option<Vec<FolderWatch>>) -> Option<Vec<Vec<String>>> {
+        let unchanged = watches.is_some() && self.watches == *watches;
+        self.files.filter(|_| unchanged && narrows(&self.query, query))
+    }
+}
+
+/// The watches of the folders `query` searches; `None` when a change there could give it another file unheard.
+pub fn search_watches(query: &Query, watcher: &Watcher) -> Option<Vec<FolderWatch>> {
+    let watch = |folder_query: &FolderQuery| watcher.folder_watch(&folder_query.folder).filter(|watch| hears_every_change(folder_query, &watch.excludes));
+    query.folder_queries.iter().map(watch).collect()
+}
+
+fn hears_every_change(folder_query: &FolderQuery, watch_excludes: &[String]) -> bool {
+    // What `files.watcherExclude` leaves out by default, as long as the search leaves it out too.
+    let is_default = |pattern: &String| matches!(pattern.trim_start_matches(['*', '/']), ".git/objects/**" | ".git/subtree-cache/**" | ".hg/store/**");
+    let is_excluded = |pattern: &str| folder_query.exclude_pattern.as_ref().is_some_and(|excludes| excludes.get(pattern) == Some(&Value::Bool(true)));
+    // The ignore files above the folder and the user's own have no watch.
+    let ignore_files_inside = folder_query.disregard_ignore_files || (folder_query.disregard_parent_ignore_files && folder_query.disregard_global_ignore_files);
+    watch_excludes.iter().all(is_default) && is_excluded("**/.git") && is_excluded("**/.hg") && ignore_files_inside
+}
+
 impl Match {
-    pub fn new(preview_lines: Vec<String>, preview_range: SearchRange, range: SearchRange) -> Self {
-        Match { range, preview_lines, preview_range }
+    pub fn new(preview_lines: impl Into<Arc<[String]>>, preview_range: SearchRange, range: SearchRange) -> Self {
+        Match { range, preview_lines: preview_lines.into(), preview_range }
     }
 
     /// `_oneLinePreviewText`.
@@ -194,7 +230,7 @@ impl SearchResult {
                 continue;
             }
             let Some(locations) = result["rangeLocations"].as_array() else { continue };
-            let preview_lines: Vec<String> = result["previewText"].as_str().unwrap_or_default().split('\n').map(str::to_string).collect();
+            let preview_lines: Arc<[String]> = result["previewText"].as_str().unwrap_or_default().split('\n').map(str::to_string).collect();
             for location in locations {
                 let (Some(preview), Some(source)) = (search_range(&location["preview"]), search_range(&location["source"])) else { continue };
                 if preview.start_line >= preview_lines.len() || preview.end_line >= preview_lines.len() {
@@ -458,7 +494,7 @@ fn replace_with_case_operations(text: &str, found: &TextMatch, replace_string: &
     let mut result = String::new();
     let mut index = 0;
     // `/([\s\S]*?)((?:\\[uUlL])+?|)(\$[0-9]+)([\s\S]*?)/g`: each `$n` with the case operations right before it.
-    while let Some((prefix_end, group_start, group_end)) = next_group_reference(&chars, index) {
+    'references: while let Some((prefix_end, group_start, group_end)) = next_group_reference(&chars, index) {
         let prefix: String = chars[index..prefix_end].iter().collect();
         let case_ops: Vec<char> = chars[prefix_end..group_start].iter().filter(|char| **char != '\\').copied().collect();
         let reference: String = chars[group_start..group_end].iter().collect();
@@ -471,26 +507,34 @@ fn replace_with_case_operations(text: &str, found: &TextMatch, replace_string: &
             continue;
         };
         result.push_str(&prefix);
-        let group: Vec<char> = group.chars().collect();
-        let mut position = 0;
-        while position < case_ops.len() {
-            match case_ops[position] {
+        let mut remaining = group.chars();
+        let mut ops = case_ops.into_iter().peekable();
+        while let Some(op) = ops.next() {
+            match op {
                 'U' => {
-                    result.extend(group.iter().skip(position).flat_map(|char| char.to_uppercase()));
-                    position = group.len();
+                    result.push_str(&remaining.as_str().to_uppercase());
+                    continue 'references;
                 }
                 'L' => {
-                    result.extend(group.iter().skip(position).flat_map(|char| char.to_lowercase()));
-                    position = group.len();
+                    result.push_str(&remaining.as_str().to_lowercase());
+                    continue 'references;
                 }
-                'u' => result.extend(group.get(position).into_iter().flat_map(|char| char.to_uppercase())),
-                _ => result.extend(group.get(position).into_iter().flat_map(|char| char.to_lowercase())),
+                _ => {
+                    let Some(ch) = remaining.next() else { break };
+                    if ch.len_utf16() == 2 {
+                        // replace.ts applies single-unit operations to each surrogate separately.
+                        // Neither can change case. A following U or L still acts on the suffix.
+                        result.push(ch);
+                        let _ = ops.next_if(|&next| matches!(next, 'u' | 'l'));
+                    } else if op == 'u' {
+                        result.extend(ch.to_uppercase());
+                    } else {
+                        result.extend(ch.to_lowercase());
+                    }
+                }
             }
-            position += 1;
         }
-        if position < group.len() {
-            result.extend(&group[position..]);
-        }
+        result.push_str(remaining.as_str());
     }
     result.extend(&chars[index..]);
     js_replace(text, found, &result)

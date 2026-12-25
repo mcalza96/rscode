@@ -62,6 +62,11 @@ fn workbench_with_packages<'a>(name: &str, packages: &[Package], cx: &'a mut Tes
             exthost::scan::scan_extension(&folder, false).unwrap()
         })
         .collect();
+    let (workbench, cx) = workbench_running(extensions, user, cx);
+    (Fixture { dir }, workbench, cx)
+}
+
+fn workbench_running(extensions: Vec<exthost::scan::ScannedExtension>, user: PathBuf, cx: &mut TestAppContext) -> (gpui::Entity<Workbench>, &mut VisualTestContext) {
     let app_root = Path::new(env!("VSCODE_SRC")).to_path_buf();
     let themes = exthost::scan::scan_extension(&app_root.join("extensions/theme-defaults"), true).unwrap();
     let theme = crate::theme::load_theme(&[themes], "Dark Modern").unwrap();
@@ -70,7 +75,7 @@ fn workbench_with_packages<'a>(name: &str, packages: &[Package], cx: &'a mut Tes
     let (sender, _messages) = std::sync::mpsc::channel();
     let (workbench, cx) = cx.add_window_view(|_, cx| Workbench::new(theme, app_root, None, Languages::new(&[]), settings, HostSync::new(sender), cx));
     workbench.update(cx, |workbench, cx| workbench.set_running_extensions(extensions, cx));
-    (Fixture { dir }, workbench, cx)
+    (workbench, cx)
 }
 
 fn notifications(workbench: &gpui::Entity<Workbench>, cx: &mut VisualTestContext) -> Vec<String> {
@@ -121,6 +126,52 @@ fn the_language_servers_of_a_language_come_from_the_running_zed_extensions(cx: &
     assert_eq!(run(&workbench, cx, "_zed.languageServerStatus", status.clone()).unwrap(), json!({ "status": "downloading" }));
     workbench.update(cx, |workbench, cx| workbench.set_running_extensions(Vec::new(), cx));
     workbench.read_with(cx, |workbench, _| assert!(workbench.zed_code.statuses.lock().unwrap().is_empty(), "an uninstalled extension's statuses are gone"));
+}
+
+/// extensions/builtin/blood with its committed `extension.wasm`.
+fn blood_extension() -> exthost::scan::ScannedExtension {
+    exthost::scan::scan_extension(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../extensions/builtin/blood"), true).unwrap()
+}
+
+#[gpui::test]
+fn the_blood_extension_starts_blood_lsp_from_the_path_or_the_setting(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("code-gpui-blood-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("User")).unwrap();
+    let _fixture = Fixture { dir: dir.clone() };
+    let (workbench, cx) = workbench_running(vec![blood_extension()], dir.join("User"), cx);
+    workbench.update(cx, |workbench, _| workbench.zed_code.shell_env.set(Arc::new(vec![("PATH".into(), dir.to_string_lossy().into_owned())])).unwrap());
+    let servers = run(&workbench, cx, "_zed.languageServers", json!("blood")).unwrap();
+    assert_eq!((&servers[0]["extensionId"], &servers[0]["server"], &servers[0]["languageIds"]), (&json!("rscode.blood"), &json!("blood"), &json!({ "blood": "blood" })));
+
+    let request = json!({ "extensionId": "rscode.blood", "folder": dir, "language": "blood", "server": "blood" });
+    let missing = run(&workbench, cx, "_zed.languageServerCommand", request.clone()).unwrap_err();
+    assert!(missing.as_str().unwrap().contains("blood.binary.path"), "{missing}");
+
+    let blood = dir.join(if cfg!(windows) { "blood.exe" } else { "blood" });
+    std::fs::write(&blood, "").unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&blood, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    assert_eq!(run(&workbench, cx, "_zed.languageServerCommand", request.clone()).unwrap(), json!({ "args": ["lsp"], "command": blood, "env": {} }));
+
+    set(&workbench, cx, "blood.binary.path", json!("/opt/blood"));
+    assert_eq!(run(&workbench, cx, "_zed.languageServerCommand", request).unwrap(), json!({ "args": ["lsp"], "command": "/opt/blood", "env": {} }));
+}
+
+#[test]
+fn the_blood_extension_colors_blood_files() {
+    let languages = Languages::new(&[blood_extension()]);
+    let grammar = languages.grammars.grammar("blood").unwrap();
+    let scope_of = |line: &str, text: &str| {
+        let at = line.find(text).unwrap();
+        let (tokens, _) = grammar.tokenize_line(line, None).unwrap();
+        tokens.iter().find(|token| token.start <= at && at < token.end).unwrap().scopes.names().last().unwrap().to_string()
+    };
+    let line = r#"pub fn page_size() -> u64 { "page ${n + 25}" } // rows"#;
+    let expected = [("pub", "storage.modifier.blood"), ("fn", "storage.type.blood"), ("page_size", "entity.name.function.blood"), ("u64", "support.type.primitive.blood"), ("page ", "string.quoted.double.blood"), ("25", "constant.numeric.blood"), ("// rows", "comment.line.double-slash.blood")];
+    for (text, scope) in expected {
+        assert_eq!(scope_of(line, text), scope, "{text}");
+    }
 }
 
 #[gpui::test]
@@ -336,7 +387,7 @@ fn alive(pid: &str) -> bool {
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat.rsplit_once(") ").is_some_and(|(_, rest)| !rest.starts_with('Z')))
 }
 
-/// The bridge (port/extensions/zed-support) in a real extension host, through the `_zed.*` commands: the fixture
+/// The bridge (extensions/builtin/zed-support) in a real extension host, through the `_zed.*` commands: the fixture
 /// extension's server starts for a TOML file of the workspace folder and for a loose one, each with its folder as
 /// root, the user's options merged over the extension's and the language id of the manifest's `language_ids`; it gets
 /// its configuration on request and after `initialized`, and its hover reaches `_executeHoverProvider` and the
@@ -373,7 +424,7 @@ fn the_bridge_starts_a_zed_server_with_the_extension_s_options_and_configuration
 
     let checkout = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
     let mut extensions = workbench.read_with(cx, |workbench, _| workbench.extensions.clone());
-    extensions.push(exthost::scan::scan_extension(&checkout.join("port/extensions/zed-support"), true).unwrap());
+    extensions.push(exthost::scan::scan_extension(&checkout.join("extensions/builtin/zed-support"), true).unwrap());
     let user_data = fixture.dir.join("host-data");
     let workspace = config::workspace::Workspace::folder(folder.clone());
     let paths = SessionPaths { app_root: Path::new(env!("VSCODE_SRC")), user_data: &user_data, workspace: Some(&workspace) };

@@ -19,7 +19,7 @@ use crate::file_icons::FolderIcon;
 use crate::history::HistoryNavigator;
 use crate::input_box::InputBox;
 use crate::search_editor::SearchConfiguration;
-use crate::search_model::{MessageLink, PatternInfo, ReplacePattern, SearchResult, compare_paths};
+use crate::search_model::{LastSearch, MessageLink, PatternInfo, ReplacePattern, SearchResult, compare_paths};
 
 /// The view the side bar shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -135,6 +135,8 @@ pub struct SearchView {
     pub warnings: Vec<String>,
     pub(super) cancellation: Option<Arc<Cancellation>>,
     pub(super) run: Option<Task<()>>,
+    /// The last search: one typed after it is narrowed to its files.
+    pub(super) last: Option<LastSearch>,
     /// `triggerQueryDelayer`: a search typed into the inputs waits for `search.searchOnTypeDebouncePeriod`.
     pub(super) delayed: Option<Task<()>>,
     /// `addToSearchHistoryDelayer`: a search joins the histories of the search and pattern inputs after 2 seconds.
@@ -176,6 +178,7 @@ impl SearchView {
             warnings: Vec::new(),
             cancellation: None,
             run: None,
+            last: None,
             delayed: None,
             history_update: None,
             replace_history_update: None,
@@ -619,7 +622,7 @@ impl Workbench {
         let sticky = self.tree_sticky_rows(ListId::Search, &depths);
         let sticky_rows = rows.clone();
         let horizontal = self.horizontal_scrolling(ListId::Search);
-        let widest = self.widest_search_row(&rows);
+        let widest = horizontal.then(|| self.widest_search_row(&rows));
         let list = uniform_list(
             "search-results-list",
             count,
@@ -629,7 +632,7 @@ impl Workbench {
             }),
         )
         .track_scroll(&self.search.scroll)
-        .when(horizontal, |list| list.with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained).with_width_from_item(Some(widest)))
+        .when_some(widest, |list, widest| list.with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained).with_width_from_item(Some(widest)))
         .size_full();
         let sticky_elements = sticky.iter().map(|row| self.search_row(&sticky_rows[row.index], row.index, tree_focused, true, cx)).collect();
         let sticky_container = self.tree_sticky_container(ListId::Search, &sticky, sticky_elements, cx);
@@ -865,11 +868,10 @@ impl Workbench {
 
     /// The home folder as `~` (labelService `tildify`).
     pub(super) fn tildify(&self, path: &Path) -> String {
-        let text = path.to_string_lossy().into_owned();
-        match std::env::var("HOME") {
-            Ok(home) if !home.is_empty() && text.starts_with(&home) => format!("~{}", &text[home.len()..]),
-            _ => text,
+        if !cfg!(windows) && let Some(tail) = std::env::var_os("HOME").filter(|home| !home.is_empty()).and_then(|home| path.strip_prefix(home).ok()) {
+            return if tail.as_os_str().is_empty() { "~".into() } else { format!("~{}{tail}", std::path::MAIN_SEPARATOR, tail = tail.display()) };
         }
+        path.to_string_lossy().into_owned()
     }
 
     pub(super) fn collapse_results(&self) -> String {

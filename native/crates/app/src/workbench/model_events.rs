@@ -118,7 +118,7 @@ impl Workbench {
         let model = change.model.borrow();
         let (scheme, path) = (model.document.scheme.clone(), model.document.path.clone());
         drop(model);
-        self.search_model_changed(change, &scheme, &path, cx);
+        self.search_model_changed(change, &path, cx);
         self.language_detection_content_changed(&scheme, &path, cx);
         self.semantic_tokens_content_changed(&uri_string(&scheme, &path), cx);
         self.cell_status_bar_content_changed(&scheme, &path, cx);

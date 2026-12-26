@@ -184,8 +184,10 @@ impl FileMatch {
             let preview = SearchRange { start_line: 0, start_column, end_line: end.line - start.line, end_column };
             let range = SearchRange { start_line: start.line, start_column, end_line: end.line, end_column };
             let new = Match::new(preview_lines, preview, range);
-            if !self.removed.iter().any(|removed| removed.range == new.range && removed.match_string() == new.match_string()) {
-                self.add(new);
+            // `find_matches` answers in model order without repeats: a match can only repeat the last one added.
+            let repeated = self.matches.last().is_some_and(|last| last.range == new.range && last.match_string() == new.match_string());
+            if !repeated && !self.removed.iter().any(|removed| removed.range == new.range && removed.match_string() == new.match_string()) {
+                self.matches.push(new);
             }
         }
     }

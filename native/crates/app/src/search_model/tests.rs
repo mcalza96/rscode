@@ -413,3 +413,16 @@ fn localized_search_messages_preserve_patterns_and_replacements() {
     }
     assert_eq!(result_count_message(3, 2), "3 results in 2 files");
 }
+
+#[test]
+fn many_matches_of_a_model_keep_its_order() {
+    let lines: Vec<String> = (0..12_000).map(|line| format!("the {line} the")).collect();
+    let params = SearchParams { search_string: "the", is_regex: false, match_case: false, word_separators: None };
+    let mut result = SearchResult::default();
+    result.set_model_matches(0, Path::new("/folder/file.txt"), &lines, &params);
+    let matches = &result.files[0].matches;
+    assert_eq!(matches.len(), DEFAULT_MAX_SEARCH_RESULTS);
+    assert!(matches.windows(2).all(|pair| compare_starts(&pair[0].range, &pair[1].range) == Ordering::Less));
+    let last = &matches[DEFAULT_MAX_SEARCH_RESULTS - 1].range;
+    assert_eq!((last.start_line, last.start_column), (9_999, 9));
+}

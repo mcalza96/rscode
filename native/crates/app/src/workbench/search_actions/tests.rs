@@ -9,7 +9,7 @@ use exthost::scan::scan_extension;
 use gpui::{Modifiers, MouseButton, TestAppContext, VisualTestContext, point, px};
 use serde_json::{Value, json};
 
-use super::FILE_CHANGE_DELAY;
+use super::{FILE_CHANGE_DELAY, MODEL_UPDATE_DELAY};
 use crate::host_sync::HostSync;
 use crate::languages::Languages;
 use crate::menus::MenuAction;
@@ -18,6 +18,7 @@ use crate::workbench::Workbench;
 #[cfg(not(target_os = "macos"))]
 use crate::workbench::input_box_view::InputId;
 use crate::workbench::layout::Part;
+use crate::workbench::part_view::CachedPart;
 use crate::workbench::search_view::{MessagePart, RowKey, SearchField, SideBarView, keep_before_ellipsis};
 
 fn search<'a>(name: &str, cx: &'a mut TestAppContext) -> (PathBuf, gpui::Entity<Workbench>, &'a mut VisualTestContext) {
@@ -471,6 +472,55 @@ fn search_finds_the_text_of_an_unsaved_editor_instead_of_the_file(cx: &mut TestA
     cx.simulate_input("gamma ");
     run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "gamma", "triggerSearch": true })], cx);
     assert_eq!(result_files(&workbench, &dir, cx), [("sub/b.txt".to_string(), 1)]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// fileMatch.ts: an edited file's matches move with the text and are found again 250 ms after the last edit
+/// (`_updateScheduler`); Replace All right after an edit replaces the matches the file has then.
+#[gpui::test]
+fn an_edited_files_matches_follow_the_text_until_found_again(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-model-update", cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("a.txt"), true, window, cx));
+    run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "alpha", "replace": "omega", "triggerSearch": true })], cx);
+    let ranges = |cx: &mut VisualTestContext| {
+        workbench.read_with(cx, |workbench, _| {
+            let file = workbench.search.result.files.iter().find(|file| file.path == dir.join("a.txt")).unwrap();
+            file.matches.iter().map(|found| (found.range.start_line, found.range.start_column, found.range.end_column)).collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(ranges(cx), [(0, 0, 5), (1, 0, 5)]);
+    let caret_at_start = |cx: &mut VisualTestContext| {
+        workbench.update_in(cx, |workbench, window, cx| {
+            workbench.editors.active_mut().unwrap().set_selections(vec![crate::editor::Selection::caret(crate::editor::Position::new(0, 0))]);
+            window.focus(&workbench.editor_focus.clone(), cx);
+        });
+        cx.run_until_parked();
+    };
+
+    let renders = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        [Part::SideBar, Part::ActivityBar].map(|part| workbench.read_with(cx, |workbench, cx| workbench.part_view_entity(CachedPart::Grid(part)).expect("the part draws").read(cx).renders))
+    };
+    caret_at_start(cx);
+    // The first key makes the file dirty, which every part that shows the editor's dirty mark draws.
+    cx.simulate_input("alpha");
+    let before = renders(cx);
+    cx.simulate_input(" ");
+    assert_eq!(ranges(cx), [(0, 6, 11), (1, 0, 5)], "the matches move with the typed text");
+    let after = renders(cx);
+    assert!(after[0] > before[0], "the Search view draws its rows at their new ranges");
+    assert_eq!(after[1], before[1], "the activity bar keeps its frame");
+    assert_eq!(message(&workbench, cx), "4 results in 2 files - [Open in editor]");
+    cx.executor().advance_clock(MODEL_UPDATE_DELAY);
+    cx.run_until_parked();
+    assert_eq!(ranges(cx), [(0, 0, 5), (0, 6, 11), (1, 0, 5)], "found again after the delay");
+    assert_eq!(message(&workbench, cx), "5 results in 2 files - [Open in editor]");
+
+    caret_at_start(cx);
+    cx.simulate_input("alpha ");
+    run(&workbench, "search.action.replaceAll", Vec::new(), cx);
+    let lines = workbench.read_with(cx, |workbench, _| workbench.editors.model("file", &dir.join("a.txt")).unwrap().document().lines.clone());
+    assert_eq!(lines, ["omega omega omega beta", "omega", ""], "Replace All finds the matches again first");
     std::fs::remove_dir_all(dir).unwrap();
 }
 

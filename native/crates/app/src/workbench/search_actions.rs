@@ -19,10 +19,11 @@ use super::auto_save::SaveReason;
 use super::explorer_actions::confirm;
 use super::find_widget::HISTORY_LIMIT;
 use super::input_box_view::InputId;
+use super::links::{end_after, tracked};
 use super::search_view::{MessagePart, RowAction, RowKey, RowKind, SEARCH_FIELDS, SearchField, SearchOption, SearchUiState, SearchView, SideBarView};
 use crate::anything_quick_access::TextRange;
 use crate::commands::Outcome;
-use crate::editor::{TextDocument, char_column};
+use crate::editor::{ContentChanged, TextDocument, char_column};
 use crate::editor::find::search::SearchParams;
 use crate::history::HistoryNavigator;
 use crate::input_box::InputBox;
@@ -40,6 +41,8 @@ const SEARCH_HISTORY_KEY: &str = "workbench.search.history";
 const SLOW_SEARCH: Duration = Duration::from_secs(2);
 /// Longer than the system takes to tell the file watcher of a change.
 const FILE_CHANGE_DELAY: Duration = Duration::from_secs(1);
+/// fileMatch.ts `_updateScheduler`: a model's matches are found again this long after its last edit.
+const MODEL_UPDATE_DELAY: Duration = Duration::from_millis(250);
 /// replaceService.ts `toReplaceResource`: the file's path with the `private` scheme and its scheme in the query.
 const REPLACE_PREVIEW_QUERY: &str = r#"{"scheme":"file"}"#;
 
@@ -1110,9 +1113,44 @@ impl Workbench {
         cx.notify();
     }
 
-    /// A model with results changed: its file's matches are found again in it (`FileMatchImpl.updateMatchesForModel`).
-    /// Returns whether it had results, which the Search view shows.
-    pub(super) fn search_model_changed(&mut self, scheme: &str, path: &Path) -> bool {
+    /// A model with results changed: its file's matches move with the edit, as upstream's decorations do, and are found
+    /// again in it 250 ms after its last edit (fileMatch.ts `_updateScheduler`, `updateMatchesForModel`). The window
+    /// draws the editor and the Search view's part, not every part.
+    pub(super) fn search_model_changed(&mut self, change: &ContentChanged, scheme: &str, path: &Path, cx: &mut Context<Self>) {
+        if self.search.pattern.is_none() {
+            return;
+        }
+        let Some(file) = self.search.result.files.iter_mut().find(|file| file.path == path) else { return };
+        follow_edit(&mut file.matches, change);
+        // The rows are keyed by their ranges: the Search view draws them again, alone, so a click opens the match
+        // where it moved.
+        let part = self.scm_view_part(super::view_locations::SEARCH_VIEW, super::view_panes::PaneContainer::Search);
+        self.notify_parts(&[super::part_view::CachedPart::Grid(part)], cx);
+        let key = (scheme.to_string(), path.to_path_buf());
+        let task_key = key.clone();
+        let task = cx.spawn(async move |workbench, cx| {
+            cx.background_executor().timer(MODEL_UPDATE_DELAY).await;
+            let _ = workbench.update(cx, |workbench, cx| {
+                if workbench.search.model_updates.remove(&task_key).is_some() && workbench.update_search_model(&task_key.0, &task_key.1) {
+                    cx.notify();
+                }
+            });
+        });
+        self.search.model_updates.insert(key, task);
+    }
+
+    /// The models edited since their matches were last found, found again now: before an action that acts on the
+    /// matches by their ranges or indexes, and after a replace (fileMatch.ts `updatesMatchesForLineAfterReplace`).
+    pub(super) fn update_search_models(&mut self) {
+        let pending: Vec<(String, PathBuf)> = self.search.model_updates.drain().map(|(key, _)| key).collect();
+        for (scheme, path) in pending {
+            self.update_search_model(&scheme, &path);
+        }
+    }
+
+    /// `FileMatchImpl.updateMatchesForModel`: the file's matches are found again in its model. Returns whether the
+    /// file had results, which the Search view shows.
+    fn update_search_model(&mut self, scheme: &str, path: &Path) -> bool {
         let Some(pattern) = self.search.pattern.as_ref() else { return false };
         let Some(file) = self.search.result.files.iter().find(|file| file.path == path) else { return false };
         let Some(model) = self.editors.model(scheme, path) else { return false };
@@ -1302,6 +1340,7 @@ impl Workbench {
     /// replaceService.ts `updateReplacePreview`: a `private:` model of the file's text with every match of the file
     /// replaced; false when the file has no matches or no model.
     fn write_replace_preview(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        self.update_search_models();
         let Some(pattern) = self.search.replace_pattern() else { return false };
         let Some(file_match) = self.search.result.files.iter().find(|file| file.path == path) else { return false };
         let Some(source) = self.editors.model("file", path) else { return false };
@@ -1356,6 +1395,7 @@ impl Workbench {
     /// the file or folder (`ReplaceAction`, `ReplaceAllAction`, `ReplaceAllInFolderAction`). The focus moves to the row
     /// that takes its place.
     pub(super) fn search_row_action(&mut self, key: &RowKey, action: RowAction, window: &mut Window, cx: &mut Context<Self>) {
+        self.update_search_models();
         let folders = self.search_folders();
         let position = self.search.rows(&folders, Some(&self.collapse_results())).iter().position(|row| row.key == *key);
         let targets = self.search_row_targets(key);
@@ -1420,6 +1460,7 @@ impl Workbench {
             eprintln!("search replace: {error}");
             return;
         }
+        self.update_search_models();
         for (scheme, path) in paths {
             drop(self.save_model(scheme.to_string(), path, SaveReason::Explicit, cx));
         }
@@ -1427,6 +1468,7 @@ impl Workbench {
 
     /// `replaceAll`: confirmed, every match is replaced, the results go and the message tells what was replaced.
     fn replace_all(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Outcome {
+        self.update_search_models();
         if !self.search.replace_active || self.search.result.is_empty() {
             return Outcome::done();
         }
@@ -1490,6 +1532,22 @@ impl Workbench {
 }
 
 /// searchActionsCopy.ts `matchToString`.
+/// intervalTree.ts `nodeAcceptEdit` for the matches of an edited model until it is searched again: each match's start
+/// sticks to the text after it and its end to the text before it (`NeverGrowsWhenTypingAtEdges`).
+fn follow_edit(matches: &mut [crate::search_model::Match], change: &ContentChanged) {
+    for content in &change.changes {
+        let start = (content.start_line, content.start_column);
+        let end = (content.end_line, content.end_column);
+        let new_end = end_after(start, &content.text);
+        for found in matches.iter_mut() {
+            let range = &mut found.range;
+            let moved_start = tracked((range.start_line + 1, range.start_column + 1), start, end, new_end, false);
+            let moved_end = tracked((range.end_line + 1, range.end_column + 1), start, end, new_end, true).max(moved_start);
+            (range.start_line, range.start_column, range.end_line, range.end_column) = (moved_start.0 - 1, moved_start.1 - 1, moved_end.0 - 1, moved_end.1 - 1);
+        }
+    }
+}
+
 fn search_match_text(found: &crate::search_model::Match, indent: usize) -> String {
     let prefix = format!("{},{}", found.range.start_line + 1, found.range.start_column + 1);
     format!("{}{prefix}: {}", " ".repeat(indent), found.full_match_text(true))

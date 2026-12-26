@@ -141,6 +141,9 @@ pub struct SearchView {
     pub(super) delayed: Option<Task<()>>,
     /// `addToSearchHistoryDelayer`: a search joins the histories of the search and pattern inputs after 2 seconds.
     pub(super) history_update: Option<Task<()>>,
+    /// fileMatch.ts `_updateScheduler` of each edited model with results, by scheme and path: its matches are found
+    /// again once it fires.
+    pub(super) model_updates: HashMap<(String, PathBuf), Task<()>>,
     /// `_replaceHistoryDelayer`: the replace value joins its history 500 ms after it changes.
     pub(super) replace_history_update: Option<Task<()>>,
 }
@@ -182,6 +185,7 @@ impl SearchView {
             delayed: None,
             history_update: None,
             replace_history_update: None,
+            model_updates: HashMap::new(),
         }
     }
 

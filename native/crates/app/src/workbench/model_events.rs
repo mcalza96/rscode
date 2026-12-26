@@ -87,7 +87,8 @@ impl Workbench {
 
     /// The listeners of a content change, or of a cursor move without one. Returns whether what changed shows only
     /// in the active editor: false for a model it does not show (a host edit, a save participant), which can show
-    /// anywhere, and for one the Search view has matches in; `None` for a move without an active editor.
+    /// anywhere; `None` for a move without an active editor. The Search view's matches in the model draw again once
+    /// they are found again (`search_model_changed`).
     fn announce_model_change(&mut self, change: Option<ContentChanged>, cursor: Cursor, cx: &mut Context<Self>) -> Option<bool> {
         let Some(change) = change else {
             self.editors.active()?;
@@ -96,11 +97,11 @@ impl Workbench {
         };
         let shown = self.editors.active().is_some_and(|editor| Rc::ptr_eq(&editor.model, &change.model));
         self.send_model_change(&change, shown, cursor.source);
-        let search_view = self.model_listeners(&change, cx);
+        self.model_listeners(&change, cx);
         if shown {
             self.editor_listeners(Some(&change), cursor, cx);
         }
-        Some(shown && !search_view)
+        Some(shown)
     }
 
     /// mainThreadDocuments.ts and mainThreadEditor.ts: `$acceptModelChanged`, then the selection of the shown model.
@@ -112,17 +113,15 @@ impl Workbench {
         }
     }
 
-    /// The listeners of any model. Returns whether one changed what a part other than the editor's shows: the
-    /// Search view's matches in the model.
-    fn model_listeners(&mut self, change: &ContentChanged, cx: &mut Context<Self>) -> bool {
+    /// The listeners of any model.
+    fn model_listeners(&mut self, change: &ContentChanged, cx: &mut Context<Self>) {
         let model = change.model.borrow();
         let (scheme, path) = (model.document.scheme.clone(), model.document.path.clone());
         drop(model);
-        let search = self.search_model_changed(&scheme, &path);
+        self.search_model_changed(change, &scheme, &path, cx);
         self.language_detection_content_changed(&scheme, &path, cx);
         self.semantic_tokens_content_changed(&uri_string(&scheme, &path), cx);
         self.cell_status_bar_content_changed(&scheme, &path, cx);
-        search
     }
 
     /// The listeners of the active code editor: its content changed with `change`, its cursors as `cursor` says.

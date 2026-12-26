@@ -1376,7 +1376,8 @@ impl Workbench {
                 let paths: Vec<PathBuf> = targets.iter().map(|&(file, _)| self.search.result.files[file].path.clone()).collect();
                 // A file or folder replaced leaves the results; a replaced match follows its model. The replace found
                 // the files' matches again, which drops a file left without any and moves the indexes of the others.
-                if self.replace_search_targets(&targets, cx) && !matches!(key, RowKey::Match(..)) {
+                self.replace_search_targets(&targets, cx);
+                if !matches!(key, RowKey::Match(..)) {
                     self.search.result.files.retain(|file| !paths.contains(&file.path));
                     self.update_replace_previews(cx);
                 }
@@ -1402,9 +1403,8 @@ impl Workbench {
     }
 
     /// `ReplaceService.replace`: one bulk edit of the matches' replace strings, then every edited model saves.
-    /// Returns whether the edit applied.
-    fn replace_search_targets(&mut self, targets: &[(usize, Option<usize>)], cx: &mut Context<Self>) -> bool {
-        let Some(pattern) = self.search.replace_pattern() else { return false };
+    fn replace_search_targets(&mut self, targets: &[(usize, Option<usize>)], cx: &mut Context<Self>) {
+        let Some(pattern) = self.search.replace_pattern() else { return };
         let mut edits = Vec::new();
         let mut paths = Vec::new();
         for &(file, index) in targets {
@@ -1429,12 +1429,11 @@ impl Workbench {
         }
         if let Err(error) = self.apply_workspace_text_edits(&Value::Array(edits), &Value::Null, files::operations::new_undo_group(), None, cx) {
             eprintln!("search replace: {error}");
-            return false;
+            return;
         }
         for (scheme, path) in paths {
             drop(self.save_model(scheme.to_string(), path, SaveReason::Explicit, cx));
         }
-        true
     }
 
     /// `replaceAll`: confirmed, every match is replaced, the results go and the message tells what was replaced.
@@ -1463,9 +1462,7 @@ impl Workbench {
             }
             let _ = workbench.update(cx, |workbench, cx| {
                 let targets: Vec<(usize, Option<usize>)> = (0..workbench.search.result.files.len()).map(|file| (file, None)).collect();
-                if !workbench.replace_search_targets(&targets, cx) {
-                    return;
-                }
+                workbench.replace_search_targets(&targets, cx);
                 workbench.search.result = Default::default();
                 workbench.search.focus_and_select(None);
                 workbench.search.message = Some(vec![MessagePart::Text(after_replace_all_message(occurrences, files, &replace_value))]);

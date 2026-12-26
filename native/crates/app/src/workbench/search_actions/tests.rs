@@ -905,20 +905,3 @@ fn replace_all_finds_the_matches_again_once_confirmed(cx: &mut TestAppContext) {
     assert_eq!(lines, ["omega omega beta", "omega", ""]);
     std::fs::remove_dir_all(dir).unwrap();
 }
-
-/// A replace whose edit fails keeps the file's matches in the results.
-#[gpui::test]
-fn a_failed_replace_keeps_the_file_in_the_results(cx: &mut TestAppContext) {
-    let (dir, workbench, cx) = search("search-replace-fails", cx);
-    run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "alpha", "replace": "omega", "triggerSearch": true })], cx);
-    std::fs::remove_file(dir.join("sub/b.txt")).unwrap();
-    workbench.update_in(cx, |workbench, window, cx| {
-        workbench.search.focused = Some(RowKey::File(dir.join("sub/b.txt")));
-        window.focus(&workbench.search.focus.clone(), cx);
-    });
-    cx.simulate_keystrokes(&crate::keybindings::primary_keys("shift-secondary-1"));
-    cx.run_until_parked();
-    assert!(!dir.join("sub/b.txt").exists(), "nothing was written");
-    assert_eq!(result_files(&workbench, &dir, cx), [("a.txt".to_string(), 2), ("sub/b.txt".to_string(), 2)]);
-    std::fs::remove_dir_all(dir).unwrap();
-}

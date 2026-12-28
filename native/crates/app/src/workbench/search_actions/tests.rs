@@ -44,6 +44,9 @@ fn search<'a>(name: &str, cx: &'a mut TestAppContext) -> (PathBuf, gpui::Entity<
     (dir, workbench, cx)
 }
 
+/// A key's time with Search view results, run by hand in release.
+mod latency;
+
 fn run(workbench: &gpui::Entity<Workbench>, command: &str, args: Vec<Value>, cx: &mut VisualTestContext) {
     workbench.update_in(cx, |workbench, window, cx| {
         workbench.execute_command(command, args, window, cx);

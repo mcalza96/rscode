@@ -510,6 +510,32 @@ fn an_edited_files_matches_are_found_again_and_draw_only_the_search_view(cx: &mu
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A key that leaves the matches as they were, their ranges and the lines they show, draws no part but the editor's.
+#[gpui::test]
+fn an_edit_that_keeps_the_matches_does_not_draw_the_search_view(cx: &mut TestAppContext) {
+    let (dir, workbench, cx) = search("search-model-unchanged", cx);
+    workbench.update_in(cx, |workbench, window, cx| workbench.open_file(dir.join("a.txt"), true, window, cx));
+    run(&workbench, "workbench.action.findInFiles", vec![json!({ "query": "alpha", "triggerSearch": true })], cx);
+    let renders = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| drop(window.draw(cx)));
+        workbench.read_with(cx, |workbench, cx| workbench.part_view_entity(CachedPart::Grid(Part::SideBar)).expect("the part draws").read(cx).renders)
+    };
+    workbench.update_in(cx, |workbench, window, cx| {
+        workbench.editors.active_mut().unwrap().set_selections(vec![crate::editor::Selection::caret(crate::editor::Position::new(2, 0))]);
+        window.focus(&workbench.editor_focus.clone(), cx);
+    });
+    cx.run_until_parked();
+    // The first key makes the file dirty, which every part that shows the editor's dirty mark draws.
+    cx.simulate_input("x");
+    let before = renders(cx);
+    cx.simulate_input("y");
+    assert_eq!(renders(cx), before, "the last line has no match, so the rows are the same");
+    cx.simulate_input(" alpha");
+    assert!(renders(cx) > before, "a new match draws the rows again");
+    assert_eq!(message(&workbench, cx), "5 results in 2 files - [Open in editor]");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// listCommands.ts on the results (`multipleSelectionSupport: true`): Shift+Down and Up grow and shrink the selection,
 /// `focusParent`, `selectAll` of the top level, `toggleSelection`, and a Shift click selecting from the anchor.
 #[gpui::test]

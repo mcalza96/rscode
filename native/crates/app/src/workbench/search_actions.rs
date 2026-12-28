@@ -1111,7 +1111,8 @@ impl Workbench {
     }
 
     /// A model with results changed: its file's matches are found again in it at once (`FileMatchImpl.updateMatchesForModel`).
-    /// Only the Search view's part shows them, so it draws again with the editor, and no other part does.
+    /// Only the Search view's part shows them, so it draws again with the editor when they changed (their ranges or the
+    /// lines they show), and no other part does.
     pub(super) fn search_model_changed(&mut self, change: &ContentChanged, path: &Path, cx: &mut Context<Self>) {
         if !self.update_search_model(path, &change.model) {
             return;
@@ -1120,14 +1121,16 @@ impl Workbench {
         self.notify_parts(&[super::part_view::CachedPart::Grid(part)], cx);
     }
 
-    /// The file's matches are found again in `model`. Returns whether the file had results.
+    /// The file's matches are found again in `model`. Returns whether the file had results and they changed.
     fn update_search_model(&mut self, path: &Path, model: &SharedModel) -> bool {
         let Some(pattern) = self.search.pattern.as_ref() else { return false };
         let Some(file) = self.search.result.files.iter().find(|file| file.path == path) else { return false };
         let word_separators = self.setting(WORD_SEPARATORS.key).as_str().unwrap_or_default().to_string();
         let params = SearchParams { search_string: &pattern.pattern, is_regex: pattern.is_reg_exp, match_case: pattern.is_case_sensitive, word_separators: pattern.is_word_match.then_some(word_separators.as_str()) };
         let folder = file.folder;
-        self.search.result.set_model_matches(folder, path, &model.borrow().document.lines, &params);
+        if !self.search.result.set_model_matches(folder, path, &model.borrow().document.lines, &params) {
+            return false;
+        }
         self.update_result_count_message();
         true
     }

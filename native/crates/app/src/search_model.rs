@@ -173,9 +173,10 @@ impl FileMatch {
 
     /// `updateMatchesForModel`: the matches found again in the model's lines (`editorMatchesToTextSearchResults`), each
     /// previewed by the lines it spans; dismissed ones stay out.
-    pub fn update_from_lines(&mut self, lines: &[String], params: &SearchParams) {
+    /// Returns whether the matches changed, their ranges or the lines they show.
+    pub fn update_from_lines(&mut self, lines: &[String], params: &SearchParams) -> bool {
         let found = find_matches(lines, params, Position::default()..Position::new(lines.len() - 1, lines[lines.len() - 1].chars().count()), false, DEFAULT_MAX_SEARCH_RESULTS);
-        self.matches.clear();
+        let mut matches: Vec<Match> = Vec::with_capacity(found.len());
         for found in found {
             let (start, end) = (found.range.start, found.range.end);
             let preview_lines = lines[start.line..=end.line].to_vec();
@@ -185,11 +186,14 @@ impl FileMatch {
             let range = SearchRange { start_line: start.line, start_column, end_line: end.line, end_column };
             let new = Match::new(preview_lines, preview, range);
             // `find_matches` answers in model order without repeats: a match can only repeat the last one added.
-            let repeated = self.matches.last().is_some_and(|last| last.range == new.range && last.match_string() == new.match_string());
+            let repeated = matches.last().is_some_and(|last| last.range == new.range && last.match_string() == new.match_string());
             if !repeated && !self.removed.iter().any(|removed| removed.range == new.range && removed.match_string() == new.match_string()) {
-                self.matches.push(new);
+                matches.push(new);
             }
         }
+        let changed = matches != self.matches;
+        self.matches = matches;
+        changed
     }
 
     /// `FileMatchImpl.add`: a match with the same range and text is already there.
@@ -248,12 +252,14 @@ impl SearchResult {
 
     /// `getOpenEditorResults` and the file match bound to its model: the file's matches found in the model's lines; a
     /// file left without matches goes.
-    pub fn set_model_matches(&mut self, folder: usize, path: &Path, lines: &[String], params: &SearchParams) {
+    /// Returns whether the file's matches changed.
+    pub fn set_model_matches(&mut self, folder: usize, path: &Path, lines: &[String], params: &SearchParams) -> bool {
         let index = self.file_index(folder, path);
-        self.files[index].update_from_lines(lines, params);
+        let changed = self.files[index].update_from_lines(lines, params);
         if self.files[index].matches.is_empty() {
             self.files.remove(index);
         }
+        changed
     }
 
     fn file_index(&mut self, folder: usize, path: &Path) -> usize {

@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::editor::{Position, utf16_column};
 use crate::editor::find::replace_pattern::replace_with_case_preserved;
-use crate::editor::find::search::{SearchParams, escape_regexp_characters, find_matches, find_next_match};
+use crate::editor::find::search::{SearchParams, escape_regexp_characters, find_matches, find_next_match, is_multiline_regex_source};
 use crate::explorer::compare_file_names;
 
 /// `MatchImpl`: one range of a text search match, with the preview lines it was found in.
@@ -37,7 +37,21 @@ pub struct FileMatch {
     pub removed: Vec<Match>,
     /// `_context`: the surrounding lines a search with context reported, by 1-based line number.
     pub context: BTreeMap<usize, String>,
+    /// The version of the open model `matches` were found in, while nothing else has changed them: the next edit of the
+    /// model then finds them again only in the lines it wrote (`FileMatch::update_from_edits`).
+    pub(crate) model_version: Option<u32>,
 }
+
+/// One edit of a model in whole lines: the lines `start..=end`, 0-based in the text before the edit, became `lines` lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineEdit {
+    pub start: usize,
+    pub end: usize,
+    pub lines: usize,
+}
+
+/// The most edits of one model change searched line by line; a change with more finds the matches in the whole model.
+const MAX_LINE_EDITS: usize = 16;
 
 /// `MatchImpl.preview()`: the text around the match as the result row shows it.
 #[derive(Debug, PartialEq)]
@@ -166,6 +180,17 @@ impl Match {
     }
 }
 
+/// A match found in a model's lines, previewed by the lines it spans.
+fn model_match(lines: &[String], found: &std::ops::Range<Position>) -> Match {
+    let (start, end) = (found.start, found.end);
+    let preview_lines = lines[start.line..=end.line].to_vec();
+    let start_column = utf16_column(&lines[start.line], start.column);
+    let end_column = utf16_column(&lines[end.line], end.column);
+    let preview = SearchRange { start_line: 0, start_column, end_line: end.line - start.line, end_column };
+    let range = SearchRange { start_line: start.line, start_column, end_line: end.line, end_column };
+    Match::new(preview_lines, preview, range)
+}
+
 impl FileMatch {
     pub fn name(&self) -> String {
         self.path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
@@ -178,13 +203,7 @@ impl FileMatch {
         let found = find_matches(lines, params, Position::default()..Position::new(lines.len() - 1, lines[lines.len() - 1].chars().count()), false, DEFAULT_MAX_SEARCH_RESULTS);
         let mut matches: Vec<Match> = Vec::with_capacity(found.len());
         for found in found {
-            let (start, end) = (found.range.start, found.range.end);
-            let preview_lines = lines[start.line..=end.line].to_vec();
-            let start_column = utf16_column(&lines[start.line], start.column);
-            let end_column = utf16_column(&lines[end.line], end.column);
-            let preview = SearchRange { start_line: 0, start_column, end_line: end.line - start.line, end_column };
-            let range = SearchRange { start_line: start.line, start_column, end_line: end.line, end_column };
-            let new = Match::new(preview_lines, preview, range);
+            let new = model_match(lines, &found.range);
             // `find_matches` answers in model order without repeats: a match can only repeat the last one added.
             let repeated = matches.last().is_some_and(|last| last.range == new.range && last.match_string() == new.match_string());
             if !repeated && !self.removed.iter().any(|removed| removed.range == new.range && removed.match_string() == new.match_string()) {
@@ -196,8 +215,76 @@ impl FileMatch {
         changed
     }
 
+    /// The matches found again after `edits`, which brought the model from the version they were found in to `version`.
+    /// For a search that cannot match across lines, only the lines the edits wrote are searched again: a match of any
+    /// other line keeps its text and moves by the lines the edits added or removed, so the result is the one a search of
+    /// the whole model gives (docs/performance.md rule 2). The whole model is searched for a multiline search, for
+    /// matches found in another version or by the text search, with dismissed matches (they come back when they move,
+    /// as `_removedTextMatches` keys them by range), at the results limit, and for more than `MAX_LINE_EDITS` edits.
+    /// Returns whether the matches changed, their ranges or the lines they show.
+    pub fn update_from_edits(&mut self, lines: &[String], params: &SearchParams, edits: &[LineEdit], version: u32) -> bool {
+        let multiline = match params.is_regex {
+            true => is_multiline_regex_source(params.search_string),
+            false => params.search_string.contains('\n'),
+        };
+        let by_lines = !multiline
+            && self.model_version.is_some_and(|known| known.checked_add(1) == Some(version))
+            && self.removed.is_empty()
+            && self.matches.len() < DEFAULT_MAX_SEARCH_RESULTS
+            && edits.len() <= MAX_LINE_EDITS
+            && !params.search_string.is_empty();
+        let changed = match by_lines {
+            true => self.update_edited_lines(lines, params, edits),
+            false => self.update_from_lines(lines, params),
+        };
+        self.model_version = Some(version);
+        changed
+    }
+
+    fn update_edited_lines(&mut self, lines: &[String], params: &SearchParams, edits: &[LineEdit]) -> bool {
+        let mut matches = self.matches.clone();
+        // The lines the edits wrote, as sorted inclusive ranges in the text after the edits so far.
+        let mut written: Vec<(usize, usize)> = Vec::new();
+        for edit in edits {
+            let (start, end) = (edit.start, edit.end.max(edit.start));
+            let added = edit.lines.max(1);
+            let moved = |line: usize| line + added - (end - start + 1);
+            matches.retain(|known| known.range.start_line < start || known.range.start_line > end);
+            for known in matches.iter_mut().filter(|known| known.range.start_line > end) {
+                known.range.start_line = moved(known.range.start_line);
+                known.range.end_line = moved(known.range.end_line);
+            }
+            let mut joined = (start, start + added - 1);
+            let mut kept = Vec::with_capacity(written.len() + 1);
+            for (from, to) in written {
+                if to < start {
+                    kept.push((from, to));
+                } else if from > end {
+                    kept.push((moved(from), moved(to)));
+                } else {
+                    joined = (joined.0.min(from), joined.1.max(if to > end { moved(to) } else { 0 }));
+                }
+            }
+            let index = kept.partition_point(|(from, _)| *from < joined.0);
+            kept.insert(index, joined);
+            written = kept;
+        }
+        let last = lines.len().saturating_sub(1);
+        for (from, to) in written.into_iter().rev() {
+            let (from, to) = (from.min(last), to.min(last));
+            let found = find_matches(lines, params, Position::new(from, 0)..Position::new(to, lines[to].chars().count()), false, DEFAULT_MAX_SEARCH_RESULTS);
+            let index = matches.partition_point(|known| known.range.start_line < from);
+            matches.splice(index..index, found.iter().map(|found| model_match(lines, &found.range)));
+        }
+        matches.truncate(DEFAULT_MAX_SEARCH_RESULTS);
+        let changed = matches != self.matches;
+        self.matches = matches;
+        changed
+    }
+
     /// `FileMatchImpl.add`: a match with the same range and text is already there.
     fn add(&mut self, new: Match) {
+        self.model_version = None;
         if self.matches.iter().any(|known| known.range == new.range && known.match_string() == new.match_string()) {
             return;
         }
@@ -253,9 +340,20 @@ impl SearchResult {
     /// `getOpenEditorResults` and the file match bound to its model: the file's matches found in the model's lines; a
     /// file left without matches goes.
     /// Returns whether the file's matches changed.
-    pub fn set_model_matches(&mut self, folder: usize, path: &Path, lines: &[String], params: &SearchParams) -> bool {
+    pub fn set_model_matches(&mut self, folder: usize, path: &Path, lines: &[String], params: &SearchParams, version: Option<u32>) -> bool {
         let index = self.file_index(folder, path);
         let changed = self.files[index].update_from_lines(lines, params);
+        self.files[index].model_version = version;
+        if self.files[index].matches.is_empty() {
+            self.files.remove(index);
+        }
+        changed
+    }
+
+    /// `set_model_matches` after `edits` brought the open model to `version` (`FileMatch::update_from_edits`).
+    pub fn edit_model_matches(&mut self, folder: usize, path: &Path, lines: &[String], params: &SearchParams, edits: &[LineEdit], version: u32) -> bool {
+        let index = self.file_index(folder, path);
+        let changed = self.files[index].update_from_edits(lines, params, edits, version);
         if self.files[index].matches.is_empty() {
             self.files.remove(index);
         }
@@ -288,6 +386,7 @@ impl SearchResult {
     /// `FileMatchImpl.remove`: the file goes when its last match does.
     pub fn remove_match(&mut self, file: usize, index: usize) {
         let removed = self.files[file].matches.remove(index);
+        self.files[file].model_version = None;
         self.files[file].removed.push(removed);
         if self.files[file].matches.is_empty() {
             self.files.remove(file);

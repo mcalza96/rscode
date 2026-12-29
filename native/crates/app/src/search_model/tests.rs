@@ -419,10 +419,99 @@ fn many_matches_of_a_model_keep_its_order() {
     let lines: Vec<String> = (0..12_000).map(|line| format!("the {line} the")).collect();
     let params = SearchParams { search_string: "the", is_regex: false, match_case: false, word_separators: None };
     let mut result = SearchResult::default();
-    result.set_model_matches(0, Path::new("/folder/file.txt"), &lines, &params);
+    result.set_model_matches(0, Path::new("/folder/file.txt"), &lines, &params, None);
     let matches = &result.files[0].matches;
     assert_eq!(matches.len(), DEFAULT_MAX_SEARCH_RESULTS);
     assert!(matches.windows(2).all(|pair| compare_starts(&pair[0].range, &pair[1].range) == Ordering::Less));
     let last = &matches[DEFAULT_MAX_SEARCH_RESULTS - 1].range;
     assert_eq!((last.start_line, last.start_column), (9_999, 9));
+}
+
+/// Replaces the chars `start..end` of `lines` with `text`, as the model's `replace` does, and returns the edit in lines.
+fn replace_lines(lines: &mut Vec<String>, start: Position, end: Position, text: &str) -> LineEdit {
+    let head: String = lines[start.line].chars().take(start.column).collect();
+    let tail: String = lines[end.line].chars().skip(end.column).collect();
+    let joined = format!("{head}{text}{tail}");
+    let new: Vec<String> = joined.split('\n').map(str::to_string).collect();
+    let edit = LineEdit { start: start.line, end: end.line, lines: new.len() };
+    lines.splice(start.line..=end.line, new);
+    edit
+}
+
+/// Edits searched again line by line give the matches a search of the whole model gives, for literal, case-sensitive,
+/// whole-word and single-line regex searches, over edits that add, remove and join lines, several to a change.
+#[test]
+fn matches_found_again_in_the_edited_lines_are_those_of_the_whole_model() {
+    let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % bound as u64) as usize
+    };
+    let pieces = ["alpha", "Alpha", "beta", " ", "\n", "alphabet", "x", "", "alpha\nalpha", "\n\n"];
+    let searches = [("alpha", false, false, false), ("Alpha", false, true, false), ("alpha", false, false, true), ("al+pha\\b", true, false, false), ("^alpha", true, false, false), ("a$", true, false, false)];
+    for (search_string, is_regex, match_case, whole_word) in searches {
+        let params = SearchParams { search_string, is_regex, match_case, word_separators: whole_word.then_some("`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?") };
+        let mut lines: Vec<String> = (0..40).map(|line| format!("alpha {line} beta alpha{line}")).collect();
+        let mut file = FileMatch { path: "/folder/file.txt".into(), ..FileMatch::default() };
+        file.update_from_lines(&lines, &params);
+        file.model_version = Some(1);
+        for version in 2..400 {
+            // A change's edits go from the end of the text to its start, each in the text the one after it left.
+            let before = file.matches.clone();
+            let mut edits = Vec::new();
+            let mut limit = Position::new(lines.len() - 1, lines[lines.len() - 1].chars().count());
+            for _ in 0..1 + next(3) {
+                let start_line = next(limit.line + 1);
+                let start_column = next(lines[start_line].chars().count() + 1);
+                let start = Position::new(start_line, start_column).min(limit);
+                let end_line = (start.line + next(3)).min(limit.line);
+                let end_column = if end_line == start.line { start.column + next(lines[end_line].chars().count() - start.column + 1) } else { next(lines[end_line].chars().count() + 1) };
+                let end = Position::new(end_line, end_column).min(limit);
+                let text: String = (0..next(3)).map(|_| pieces[next(pieces.len())]).collect();
+                edits.push(replace_lines(&mut lines, start, end, &text));
+                if start.line == 0 && start.column == 0 {
+                    break;
+                }
+                limit = start;
+            }
+            let changed = file.update_from_edits(&lines, &params, &edits, version);
+            assert_eq!(changed, file.matches != before, "the change is reported");
+            let mut whole = FileMatch { path: "/folder/file.txt".into(), ..FileMatch::default() };
+            whole.update_from_lines(&lines, &params);
+            assert_eq!(file.matches, whole.matches, "{search_string:?} after {edits:?} at version {version}");
+        }
+    }
+}
+
+/// A multiline search, dismissed matches and matches found in another version are found again in the whole model.
+#[test]
+fn edits_search_the_whole_model_when_lines_cannot_tell() {
+    let params = SearchParams { search_string: "alpha\\nbeta", is_regex: true, match_case: false, word_separators: None };
+    let mut lines = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
+    let mut file = FileMatch { path: "/folder/file.txt".into(), ..FileMatch::default() };
+    file.update_from_lines(&lines, &params);
+    file.model_version = Some(1);
+    assert_eq!(file.matches.len(), 1);
+    let edit = replace_lines(&mut lines, Position::new(2, 0), Position::new(2, 5), "alpha");
+    lines.push("beta".to_string());
+    assert!(file.update_from_edits(&lines, &params, &[LineEdit { lines: 2, ..edit }], 2));
+    assert_eq!(file.matches.len(), 2, "a match across the edited line and the next one is found");
+    let params = SearchParams { search_string: "alpha", is_regex: false, match_case: false, word_separators: None };
+    let mut lines = vec!["alpha".to_string(), "alpha".to_string()];
+    let mut result = SearchResult { files: vec![FileMatch { path: "/folder/file.txt".into(), ..FileMatch::default() }] };
+    result.set_model_matches(0, Path::new("/folder/file.txt"), &lines, &params, Some(1));
+    result.remove_match(0, 1);
+    let edit = replace_lines(&mut lines, Position::new(0, 0), Position::new(0, 0), "\n\n");
+    result.edit_model_matches(0, Path::new("/folder/file.txt"), &lines, &params, &[edit], 2);
+    let starts: Vec<_> = result.files[0].matches.iter().map(|found| found.range.start_line).collect();
+    assert_eq!(starts, [2, 3], "the dismissed match moved, so it is no longer dismissed, as `_removedTextMatches` keys it by range");
+    let mut lines = vec!["x".to_string(), "alpha".to_string()];
+    let mut file = FileMatch { path: "/folder/file.txt".into(), ..FileMatch::default() };
+    file.update_from_lines(&lines, &params);
+    file.model_version = Some(5);
+    let edit = replace_lines(&mut lines, Position::new(0, 0), Position::new(0, 1), "alpha");
+    file.update_from_edits(&lines, &params, &[LineEdit { start: 1, end: 1, lines: 1 }], 7);
+    assert_eq!(file.matches.len(), 2, "a version step of more than one searches the whole model, whatever the edits say: {edit:?}");
 }

@@ -13,7 +13,7 @@ use super::{run, search};
 #[ignore]
 fn typing_latency_with_search_view_results(cx: &mut TestAppContext) {
     let (dir, workbench, cx) = search("search-typing-latency", cx);
-    // 19,999 results stay under the limit of 20,000, at which an edit searches the whole model again.
+    // 20,000 results reach the cap of DEFAULT_MAX_SEARCH_RESULTS on what one search returns; 19,999 stay just under it.
     for (lines, per_line) in [(2_000, 3), (20_000, 1), (19_999, 1)] {
         let name = format!("large-{lines}.txt");
         let text: String = (0..lines).map(|line| format!("{} {line}\n", vec!["alpha beta"; per_line].join(" "))).collect();
